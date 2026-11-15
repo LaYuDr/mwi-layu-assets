@@ -1,9 +1,9 @@
 // ==UserScript==
 // @name         资产助手
 // @namespace    https://www.milkywayidle.com/mwi-layu-assets
-// @version      0.1.6
+// @version      0.1.9
 // @author       柆雨
-// @description  银河奶牛资产助手：按游戏原生行情估算资产，保存历史、分项变化和本地备份。
+// @description  银河奶牛资产助手：按游戏原生市场价格估算资产，记录资产历史与分项变化，支持本地备份。
 // @name:zh-CN   资产助手
 // @homepageURL  https://github.com/LaYuDr/mwi-layu-assets
 // @supportURL   https://github.com/LaYuDr/mwi-layu-assets/issues
