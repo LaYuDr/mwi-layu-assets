@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         资产助手
 // @namespace    https://www.milkywayidle.com/mwi-layu-assets
-// @version      0.1.12
+// @version      0.1.13
 // @author       柆雨
 // @description  银河奶牛资产助手：按游戏原生市场价格估算资产，记录资产历史与分项变化，支持本地备份。
 // @name:zh-CN   资产助手
@@ -509,7 +509,7 @@
     return { dispose, report, client };
   }
   if (typeof module !== "undefined" && module.exports) module.exports = { createUsageClient, boot };
-  try { boot({"pluginId":"mwi_assets","name":"资产助手","version":"0.1.12","endpoint":"https://ukpyedhl.cn-hk1.rainapp.top","development":false,"defaultEnabled":true,"reportOptOut":true}, {getValue: typeof GM_getValue === "function" ? GM_getValue : null,
+  try { boot({"pluginId":"mwi_assets","name":"资产助手","version":"0.1.13","endpoint":"https://ukpyedhl.cn-hk1.rainapp.top","development":false,"defaultEnabled":true,"reportOptOut":true}, {getValue: typeof GM_getValue === "function" ? GM_getValue : null,
 setValue: typeof GM_setValue === "function" ? GM_setValue : null,
 listen: typeof GM_addValueChangeListener === "function" ? GM_addValueChangeListener : null,
 unlisten: typeof GM_removeValueChangeListener === "function" ? GM_removeValueChangeListener : null,
@@ -3804,6 +3804,7 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
 
 // ---- source/ui/planner-sidebar-link.js ----
 // Keep this module identical across the assistants so each script can run independently.
+/* global GM_setClipboard */
 (function () {
   "use strict";
 
@@ -3995,7 +3996,7 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
           target.searchParams.delete("mwi_clip");
           link.href = target.href;
         }
-      }, 1000);
+      }, 5000);
     }
     return copied;
   }
