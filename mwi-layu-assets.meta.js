@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         资产助手
 // @namespace    https://www.milkywayidle.com/mwi-layu-assets
-// @version      0.1.13
+// @version      0.1.14
 // @author       柆雨
 // @description  银河奶牛资产助手：按游戏原生市场价格估算资产，记录资产历史与分项变化，支持本地备份。
 // @name:zh-CN   资产助手
@@ -16,13 +16,6 @@
 // @match        https://test.milkywayidle.com/*
 // @match        https://test.milkywayidlecn.com/*
 // @run-at       document-start
-// @grant        GM_getValue
-// @grant        GM_setValue
-// @grant        GM_addValueChangeListener
-// @grant        GM_removeValueChangeListener
-// @grant        GM_xmlhttpRequest
-// @connect      ukpyedhl.cn-hk1.rainapp.top
-// @antifeature  tracking Installation and daily activity statistics; see the script's settings and privacy details.
 // @grant        GM_addElement
 // @grant        unsafeWindow
 // @license      MIT
