@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         资产助手
 // @namespace    https://www.milkywayidle.com/mwi-layu-assets
-// @version      0.1.14
+// @version      0.1.15
 // @author       柆雨
 // @description  银河奶牛资产助手：按游戏原生市场价格估算资产，记录资产历史与分项变化，支持本地备份。
 // @name:zh-CN   资产助手
@@ -61,7 +61,7 @@ SOFTWARE.
   "use strict";
   // This namespace and protocol deliberately survive an enhancement-plugin split.
   const api = root.MWILayuAssets = root.MWILayuAssets || {};
-  const protocol = "mwi-assets", version = 2;
+  const protocol = "mwi-assets", version = 7;
   const coin = "/items/coin", inventory = "/item_locations/inventory";
   const validItem = value => /^\/items\/[a-z0-9_]+$/.test(value || "");
   const amount = value => typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= Number.MAX_SAFE_INTEGER ? value : null;
@@ -82,7 +82,7 @@ SOFTWARE.
     return value.map(transform);
   }
   function normalize(value) {
-    if (![1, 2].includes(value?.schema) || amount(value.observedAt) == null || value.observedAt > Date.now() + 60000 || !/^[a-f0-9]{64}$/.test(value.rulesId || "")) throw new Error("不支持的资产版本、配置或采集时间");
+    if (![1, 2, 3, 4].includes(value?.schema) || amount(value.observedAt) == null || value.observedAt > Date.now() + 60000 || !/^[a-f0-9]{64}$/.test(value.rulesId || "")) throw new Error("不支持的资产版本、配置或采集时间");
     const result = { schema: value.schema, ...scope(value), observedAt: value.observedAt, source: "game-state", rulesId: value.rulesId,
       items: rows(value.items, row => ({ ...item(row), stackKey: text(row.stackKey), id: count(row.id),
         itemLocationHrid: /^\/item_locations\/[a-z0-9_]+$/.test(row.itemLocationHrid || "") ? row.itemLocationHrid : null, count: count(row.count) })),
@@ -101,7 +101,7 @@ SOFTWARE.
       if (!/^\/items\/[a-z0-9_]+:(?:[0-9]|1[0-9]|20)$/.test(id)) throw new Error("行情标识无效");
       result.quotes[id] = { ask: amount(quote.ask), bid: amount(quote.bid), at: amount(quote.at), source: text(quote.source), stale: quote.stale === true };
     }
-    if (value.schema === 2) {
+    if (value.schema >= 2) {
       const native = value.nativeMarket;
       result.nativeMarket = { version: Number.isSafeInteger(native?.version) && native.version > 0 ? native.version : null,
         observedAt: amount(native?.observedAt), source: text(native?.source) };
@@ -111,14 +111,73 @@ SOFTWARE.
     result.items?.sort((a, b) => `${a.stackKey}:${key(a)}:${a.itemLocationHrid}`.localeCompare(`${b.stackKey}:${key(b)}:${b.itemLocationHrid}`));
     result.rooms?.sort((a, b) => a.houseRoomHrid.localeCompare(b.houseRoomHrid));
     result.listings?.sort((a, b) => a.id - b.id);
+    if (value.schema >= 4) {
+      for (const [field, hrid, prefix] of [["abilities", "abilityHrid", "abilities"], ["shrines", "guildBuffHrid", "guild_buffs"]]) {
+        result[field] = rows(value[field], row => {
+          if (!new RegExp(`^/${prefix}/[a-z0-9_]+$`).test(row?.[hrid] || "")) throw new Error("技能或神龛标识无效");
+          return { [hrid]: row[hrid], level: count(row.level) != null && row.level <= 1000 ? row.level : null };
+        }, 1000);
+        result[field]?.sort((a, b) => a[hrid].localeCompare(b[hrid]));
+      }
+    }
+    if (value.schema >= 3) {
+      // Validate before omitting empty rows. Keep ambiguous/duplicate rows so
+      // compaction cannot turn an incomplete valuation into a complete one.
+      const frequencies = (values, identify) => {
+        const counts = new Map();
+        for (const row of values || []) { const id = identify(row); counts.set(id, (counts.get(id) || 0) + 1); }
+        return counts;
+      };
+      const identity = row => row.stackKey || `${key(row)}:${row.itemLocationHrid}`;
+      const itemCounts = frequencies(result.items, identity), orderCounts = frequencies(result.listings, row => row.id);
+      result.items = result.items?.filter(row => row.count !== 0 || !row.itemLocationHrid || itemCounts.get(identity(row)) > 1) ?? null;
+      result.listings = result.listings?.filter(row => !(["/market_listing_status/filled", "/market_listing_status/cancelled", "/market_listing_status/expired"].includes(row.status)
+        && row.unclaimedItemCount === 0 && row.unclaimedCoinCount === 0 && orderCounts.get(row.id) === 1)).map(row => {
+        const { price, workingPrice, createdTimestamp, updatedAt, ...asset } = row; return asset;
+      }) ?? null;
+      result.quotes = Object.fromEntries(Object.entries(result.quotes).map(([id, quote]) => [id, { native: quote.native }]));
+    }
     return result;
   }
   function rules(value) {
     const result = { schema: 1, gameVersion: text(String(value?.versionTimestamp ?? value?.gameVersion ?? "")), items: {}, rooms: {} };
+    const progression = value?.schema >= 2 || value?.fixedPrices != null || value?.levelExperienceTable != null || value?.guildBuffDetailMap != null;
+    if (value?.fixedPrices != null) {
+      result.fixedPrices = {};
+      for (const [hrid, price] of Object.entries(value.fixedPrices)) {
+        if (!validItem(hrid) || amount(price) == null || price <= 0) throw new Error("固定估值配置无效");
+        result.fixedPrices[hrid] = price;
+      }
+    }
+    if (progression) {
+      result.schema = value?.fixedPrices != null ? 3 : 2; result.levelExperienceTable = {}; result.shrines = {};
+      for (const [level, experience] of Object.entries(value.levelExperienceTable || {})) {
+        if (/^\d{1,4}$/.test(level) && Number(level) <= 1000) result.levelExperienceTable[level] = amount(experience);
+      }
+      for (const [hrid, detail] of Object.entries(value.guildBuffDetailMap || value.shrines || {})) {
+        if (!/^\/guild_buffs\/[a-z0-9_]+$/.test(hrid)) continue;
+        const levelCosts = {};
+        for (const [level, cost] of Object.entries(detail.levelCosts || {})) {
+          if (!/^[1-9]\d{0,2}$|^1000$/.test(level) || !cost) continue;
+          levelCosts[level] = { guildTokenCost: amount(cost.guildTokenCost),
+            creditCosts: rows(cost.creditCosts, row => ({ ...item(row), count: amount(row.count) }), 1000) };
+        }
+        result.shrines[hrid] = { name: text(detail.name), isCombat: typeof detail.isCombat === "boolean" ? detail.isCombat : null, levelCosts };
+      }
+      if (Object.keys(result.shrines).length > 1000) throw new Error("神龛配置数量超出限制");
+    }
     for (const [hrid, detail] of Object.entries(value?.itemDetailMap || value?.items || {})) {
       if (!validItem(hrid)) continue;
       result.items[hrid] = { name: text(detail.name), isTradable: typeof detail.isTradable === "boolean" ? detail.isTradable : null,
         categoryHrid: text(detail.categoryHrid), sellPrice: amount(detail.sellPrice), equipment: Boolean(detail.equipmentDetail || detail.equipment) };
+      if (progression) {
+        const book = detail.abilityBookDetail;
+        result.items[hrid].abilityBookDetail = book ? { abilityHrid: /^\/abilities\/[a-z0-9_]+$/.test(book.abilityHrid || "") ? book.abilityHrid : null, experienceGain: amount(book.experienceGain) } : null;
+        result.items[hrid].guildCreditConversions = rows(detail.guildCreditConversions, row => {
+          if (!validItem(row.creditItemHrid)) throw new Error("公会信用点标识无效");
+          return { creditItemHrid: row.creditItemHrid, itemCount: amount(row.itemCount), guildTokenCount: amount(row.guildTokenCount), creditCount: amount(row.creditCount) };
+        }, 1000);
+      }
     }
     for (const [hrid, detail] of Object.entries(value?.houseRoomDetailMap || value?.rooms || {})) {
       if (!/^\/house_rooms\/[a-z0-9_]+$/.test(hrid)) continue;
@@ -158,20 +217,78 @@ SOFTWARE.
   function references(snapshot, config) {
     const found = new Map();
     for (const row of [...(snapshot.items || []), ...(snapshot.listings || []), ...(snapshot.rooms || []).flatMap(room => houseMaterials(room, config).materials)]) found.set(key(row), item(row));
+    for (const row of snapshot.abilities || []) { const book = abilityBooks(row, config); found.set(key(book), item(book)); }
+    if (snapshot.shrines?.some(row => row.level !== 0)) {
+      for (const [itemHrid, detail] of Object.entries(config.items)) if (detail.guildCreditConversions?.length) found.set(`${itemHrid}:0`, { itemHrid, enhancementLevel: 0 });
+      for (const shrine of snapshot.shrines) for (const row of shrineMaterials(shrine, config).materials) found.set(key(row), item(row));
+    }
     return [...found.values()];
   }
-  function evaluate(snapshot, config, policy = snapshot.schema === 2 ? "native" : "ask") {
+  function abilityBooks(ability, config) {
+    const itemHrid = Object.keys(config.items).find(id => config.items[id].abilityBookDetail?.abilityHrid === ability.abilityHrid)
+      || ability.abilityHrid.replace("/abilities/", "/items/");
+    const book = config.items[itemHrid]?.abilityBookDetail;
+    // MWITools uses 50 XP for these beginner books, 500 XP for the rest.
+    // Prefer the game's explicit per-book value when available.
+    const beginner = ["poke", "scratch", "smack", "quick_shot", "water_strike", "fireball", "entangle", "minor_heal"];
+    const gain = book ? book.experienceGain : beginner.includes(ability.abilityHrid.split("/").pop()) ? 50 : 500;
+    const xp = config.levelExperienceTable?.[ability.level];
+    const books = ability.level > 0 && amount(xp) != null && gain > 0 ? amount(Number((1 + xp / gain).toFixed(1))) : null;
+    return { itemHrid, enhancementLevel: 0, count: ability.level === 0 ? 0 : books };
+  }
+  function shrineMaterials(shrine, config) {
+    const costs = config.shrines?.[shrine.guildBuffHrid]?.levelCosts, materials = [], missingLevels = [];
+    if (shrine.level == null) return { materials, missingLevels: ["等级未知"] };
+    const merged = new Map();
+    for (let level = 1; level <= shrine.level; level++) {
+      const cost = costs?.[level];
+      if (!cost) { missingLevels.push(level); continue; }
+      if (cost.guildTokenCost == null || !cost.creditCosts) missingLevels.push(level);
+      for (const row of [{ itemHrid: "/items/guild_token", enhancementLevel: 0, count: cost.guildTokenCost }, ...(cost.creditCosts || [])]) {
+        const previous = merged.get(key(row));
+        merged.set(key(row), { ...row, count: row.count == null || previous?.count === null ? null : amount((previous?.count || 0) + row.count) });
+      }
+    }
+    return { materials: [...merged.values()], missingLevels };
+  }
+  function shrinePrices(snapshot, config, policy) {
+    const prices = new Map(), token = "/items/guild_token";
+    const direct = id => policy === "native" && config.fixedPrices?.[id] != null ? config.fixedPrices[id] : id === coin ? 1 : (policy !== "native" || snapshot.nativeMarket?.version > 0) && snapshot.quotes[`${id}:0`]?.[policy] > 0 ? snapshot.quotes[`${id}:0`][policy] : null;
+    for (const [id, detail] of Object.entries(config.items)) {
+      if (id === token || detail.isTradable === false && id !== coin && !(policy === "native" && config.fixedPrices?.[id] > 0)) continue;
+      const price = direct(id);
+      if (price == null) continue;
+      for (const conversion of detail.guildCreditConversions || []) {
+        if (!(conversion.itemCount > 0 && conversion.creditCount > 0)) continue;
+        const cost = amount(price * conversion.itemCount / conversion.creditCount), previous = prices.get(conversion.creditItemHrid);
+        if (cost != null && (previous == null || cost < previous)) prices.set(conversion.creditItemHrid, cost);
+      }
+    }
+    let tokenPrice = direct(token);
+    if (tokenPrice == null) for (const conversion of config.items[token]?.guildCreditConversions || []) {
+      const credit = prices.get(conversion.creditItemHrid), count = conversion.guildTokenCount ?? conversion.itemCount;
+      if (credit == null || !(count > 0 && conversion.creditCount > 0)) continue;
+      const cost = amount(credit * conversion.creditCount / count);
+      if (cost != null) tokenPrice = Math.max(tokenPrice ?? 0, cost);
+    }
+    if (tokenPrice != null) prices.set(token, tokenPrice);
+    return prices;
+  }
+  function evaluate(snapshot, config, policy = snapshot.schema >= 2 ? "native" : "ask") {
     if (!["native", "ask", "bid"].includes(policy)) throw new Error("估值口径无效");
     const lines = [], houses = [], issues = [], totals = { cash: 0, inventory: 0, equipped: 0, other: 0, market: 0, houses: 0 };
+    if (snapshot.schema >= 4) Object.assign(totals, { abilities: 0, shrines: 0 });
+    const converted = snapshot.schema >= 4 ? shrinePrices(snapshot, config, policy) : new Map();
     const categoryComplete = Object.fromEntries(Object.keys(totals).map(id => [id, true]));
     const unknownItems = () => { for (const id of ["cash", "inventory", "equipped", "other"]) categoryComplete[id] = false; };
     function value(row, category, location, extra = {}) {
       if (row.count === 0) return null;
       const quote = snapshot.quotes[key(row)] || null, definition = config.items[row.itemHrid];
-      const price = row.itemHrid === coin ? 1 : definition?.isTradable === false ? null : (policy !== "native" || snapshot.schema === 2 && snapshot.nativeMarket?.version > 0) && quote?.[policy] > 0 ? quote[policy] : null;
+      const fixedPrice = policy === "native" ? config.fixedPrices?.[row.itemHrid] : null;
+      const price = fixedPrice ?? (category === "shrines" && converted.has(row.itemHrid) ? converted.get(row.itemHrid) : row.itemHrid === coin ? 1 : definition?.isTradable === false ? null : (policy !== "native" || snapshot.schema >= 2 && snapshot.nativeMarket?.version > 0) && quote?.[policy] > 0 ? quote[policy] : null);
       const subtotal = row.count != null && price != null ? amount(row.count * price) : null;
       const line = { ...row, category, location, name: definition?.name || row.itemHrid, price, subtotal, quote,
-        reason: row.count == null ? "数量未知" : definition?.isTradable === false && row.itemHrid !== coin ? "不可交易，未估值" : price == null ? "缺少报价" : subtotal == null ? "数值超出安全范围" : "", ...extra };
+        reason: row.count == null ? "数量未知" : price == null && definition?.isTradable === false && row.itemHrid !== coin ? "不可交易，未估值" : price == null ? "缺少报价" : subtotal == null ? "数值超出安全范围" : fixedPrice != null ? `固定估值：${fixedPrice.toLocaleString("zh-CN")} 金币/个` : "", ...extra };
       lines.push(line);
       if (subtotal != null) totals[category] += subtotal;
       else categoryComplete[category] = false;
@@ -214,6 +331,23 @@ SOFTWARE.
       houses.push({ ...room, ...costs, name: config.rooms[room.houseRoomHrid]?.name || room.houseRoomHrid, lines: materials.filter(Boolean), known, complete: !missing });
       if (costs.missingLevels.length) issues.push(`${room.houseRoomHrid} 缺少建造配置：${costs.missingLevels.join("、")}`);
     }
+    if (snapshot.schema >= 4) {
+      for (const [field, idKey, title] of [["abilities", "abilityHrid", "技能"], ["shrines", "guildBuffHrid", "神龛"]]) {
+        if (!snapshot[field]) { issues.push(`尚未读取完整${title}清单`); categoryComplete[field] = false; }
+        const seen = new Set();
+        for (const row of snapshot[field] || []) {
+          if (seen.has(row[idKey])) { issues.push(`存在重复${title}，已跳过重复项`); categoryComplete[field] = false; continue; }
+          seen.add(row[idKey]);
+          if (row.level === 0) continue;
+          if (field === "abilities") value(abilityBooks(row, config), field, `已学技能 · ${row.level ?? "未知"} 级（折算技能书）`, { abilityHrid: row.abilityHrid });
+          else {
+            const costs = shrineMaterials(row, config), detail = config.shrines?.[row.guildBuffHrid];
+            if (costs.missingLevels.length) { issues.push(`${row.guildBuffHrid} 缺少神龛升级配置：${costs.missingLevels.join("、")}`); categoryComplete.shrines = false; }
+            for (const material of costs.materials) value(material, field, `${detail?.name || row.guildBuffHrid} · 0 → ${row.level ?? "未知"} 级（公会共享）`, { guildBuffHrid: row.guildBuffHrid });
+          }
+        }
+      }
+    }
     const unpriced = lines.filter(line => line.subtotal == null).length;
     const total = Object.values(totals).reduce((a, b) => a + b, 0);
     if (amount(total) == null) issues.push("资产总额超出安全数值范围");
@@ -230,71 +364,242 @@ SOFTWARE.
   "use strict";
   const api = root.MWILayuAssets, core = api.core;
   const dayMs = 86400000, offset = 8 * 3600000;
-  const categories = Object.freeze({ total: "总资产", cash: "金币", inventory: "库存", equipped: "穿戴装备", other: "其他位置", market: "市场资产", houses: "房屋" });
+  const categories = Object.freeze({ total: "总资产", cash: "金币", inventory: "库存", equipped: "穿戴装备", other: "其他位置", market: "市场资产", houses: "房屋", abilities: "技能", shrines: "神龛" });
   const dayNumber = at => Math.floor((at + offset) / dayMs);
   const dayKey = at => new Date(dayNumber(at) * dayMs).toISOString().slice(0, 10);
   const newer = (a, b) => !b || a.observedAt > b.observedAt || a.observedAt === b.observedAt && (a.id || "") > (b.id || "");
-  function summarize(snapshot, config, policy = "native") {
+  function summarize(snapshot, config, policy = "native", basis = "complete") {
     const valuation = core.evaluate(snapshot, config, policy);
-    const values = { total: valuation.complete ? valuation.knownTotal : null };
-    for (const id of Object.keys(valuation.totals)) values[id] = valuation.categoryComplete[id] ? valuation.totals[id] : null;
+    const values = { total: basis === "known" || valuation.complete ? valuation.knownTotal : null };
+    for (const id of Object.keys(valuation.totals)) values[id] = basis === "known" || valuation.categoryComplete[id] ? valuation.totals[id] : null;
     return { id: snapshot.id, at: snapshot.observedAt, day: dayKey(snapshot.observedAt), values,
-      knownTotal: valuation.knownTotal, unpriced: valuation.unpriced, stale: valuation.stale, valuation, snapshot, config };
+      basis, coverage: Object.keys(valuation.totals).join(","), knownTotal: valuation.knownTotal, unpriced: valuation.unpriced, stale: valuation.stale, valuation, snapshot, config };
   }
   function change(current, previous) {
     if (typeof current !== "number" || typeof previous !== "number" || !Number.isFinite(current) || !Number.isFinite(previous)) return { amount: null, percent: null };
     const amount = current - previous;
     return { amount, percent: previous === 0 ? current === 0 ? 0 : null : amount / previous * 100 };
   }
-  function build(entries, currentEntry, policy = "native", firstEntry = null) {
+  function pointChange(current, previous, id = "total") {
+    if (id === "total" && current?.coverage !== previous?.coverage) return { amount: null, percent: null };
+    return change(current?.values[id], previous?.values[id]);
+  }
+  function build(entries, currentEntry, policy = "native", firstEntry = null, basis = "complete", summarizePoint = summarize) {
     const owner = currentEntry?.snapshot;
-    const sameOwner = entry => entry?.snapshot.server === owner?.server && entry?.snapshot.characterId === owner?.characterId && (policy !== "native" || entry.snapshot.schema === 2);
-    const byDay = new Map();
+    const sameOwner = entry => entry?.snapshot.server === owner?.server && entry?.snapshot.characterId === owner?.characterId && (policy !== "native" || [2, 3, 4].includes(entry.snapshot.schema));
+    const byId = new Map();
     for (const entry of entries || []) {
       if (!sameOwner(entry) || !entry.config || entry.snapshot.observedAt > owner.observedAt) continue;
-      const day = dayKey(entry.snapshot.observedAt);
-      if (newer(entry.snapshot, byDay.get(day)?.snapshot)) byDay.set(day, entry);
+      byId.set(entry.snapshot.id, entry);
     }
-    if (currentEntry?.config) byDay.set(dayKey(owner.observedAt), currentEntry);
-    const points = [...byDay.values()].sort((a, b) => a.snapshot.observedAt - b.snapshot.observedAt).map(entry => summarize(entry.snapshot, entry.config, policy));
-    const current = currentEntry?.config ? summarize(owner, currentEntry.config, policy) : null;
-    const first = sameOwner(firstEntry) && firstEntry.config && firstEntry.snapshot.observedAt <= owner.observedAt ? summarize(firstEntry.snapshot, firstEntry.config, policy) : points[0] || null;
+    // The live overview is not a saved sampling point. Never append it to the chart.
+    const points = [...byId.values()].sort((a, b) => a.snapshot.observedAt - b.snapshot.observedAt || a.snapshot.id.localeCompare(b.snapshot.id)).map(entry => summarizePoint(entry.snapshot, entry.config, policy, basis));
+    const current = currentEntry?.config ? summarizePoint(owner, currentEntry.config, policy, basis) : null;
+    const first = sameOwner(firstEntry) && firstEntry.config && firstEntry.snapshot.observedAt <= owner.observedAt ? summarizePoint(firstEntry.snapshot, firstEntry.config, policy, basis) : points[0] || null;
+    return assemble(points, current, first);
+  }
+  function assemble(points, current, first = points[0] || null) {
     const baseline = points.filter(point => point.day < current?.day).at(-1) || (first?.at < current?.at ? first : null);
-    const daily = points.map((point, index) => {
-      const previous = points[index - 1], adjacent = previous && dayNumber(point.at) - dayNumber(previous.at) === 1;
-      return { ...point, delta: adjacent ? change(point.values.total, previous.values.total).amount : null };
+    const byDay = new Map();
+    for (const point of points) byDay.set(point.day, point);
+    const dayPoints = [...byDay.values()];
+    const daily = dayPoints.map((point, index) => {
+      const previous = dayPoints[index - 1], adjacent = previous && dayNumber(point.at) - dayNumber(previous.at) === 1;
+      return { ...point, delta: adjacent ? pointChange(point, previous).amount : null };
     });
-    const today = daily.at(-1)?.delta ?? null;
+    const yesterday = dayPoints.filter(point => current && dayNumber(point.at) === dayNumber(current.at) - 1).at(-1);
+    const today = pointChange(current, yesterday).amount;
     const recent = daily.filter(point => current && dayNumber(point.at) > dayNumber(current.at) - 7 && point.delta != null);
     return { points, current, first, baseline, daily, today, average: recent.length ? recent.reduce((sum, point) => sum + point.delta, 0) / recent.length : null, averageDays: recent.length };
   }
+  function buildSummaries(summaries, currentEntry, basis = "known") {
+    const owner = currentEntry?.snapshot;
+    const points = (summaries || []).filter(row => row.server === owner?.server && row.characterId === owner?.characterId && row.observedAt <= owner.observedAt)
+      .map(row => ({ id: row.id, at: row.observedAt, day: dayKey(row.observedAt), basis, coverage: Object.keys(row.totals).join(","),
+        values: { total: basis === "known" || row.complete ? row.knownTotal : null,
+          ...Object.fromEntries(Object.entries(row.totals).map(([id, value]) => [id, basis === "known" || row.categoryComplete[id] ? value : null])) },
+        knownTotal: row.knownTotal, unpriced: row.unpriced, unpricedByCategory: row.unpricedByCategory, stale: row.stale,
+        valuation: { totals: row.totals, categoryComplete: row.categoryComplete },
+        snapshot: { id: row.id, schema: row.schema, server: row.server, characterId: row.characterId, observedAt: row.observedAt, rulesId: row.rulesId } }))
+      .sort((a, b) => a.at - b.at || a.id.localeCompare(b.id));
+    return assemble(points, currentEntry?.config ? summarize(owner, currentEntry.config, "native", basis) : null);
+  }
+  function createBuilder() {
+    // The view treats loaded records/configs as immutable. New reads get new
+    // objects; weak keys release discarded histories without a global ID cache.
+    const cache = new WeakMap();
+    function cached(snapshot, config, policy, basis) {
+      let entry = cache.get(snapshot);
+      if (!entry || entry.config !== config || entry.policy !== policy || entry.basis !== basis) {
+        entry = { config, policy, basis, point: summarize(snapshot, config, policy, basis) };
+        cache.set(snapshot, entry);
+      }
+      return entry.point;
+    }
+    return (entries, current, policy = "native", first = null, basis = "complete") => build(entries, current, policy, first, basis, cached);
+  }
   function comparison(current, baseline) {
     return Object.keys(categories).map(id => ({ id, current: current?.values[id] ?? null, previous: baseline?.values[id] ?? null,
-      ...change(current?.values[id], baseline?.values[id]) }));
+      ...pointChange(current, baseline, id) }));
   }
   function itemChanges(current, baseline, category) {
-    if (!current || !baseline || !current.valuation.categoryComplete[category] || !baseline.valuation.categoryComplete[category]) return null;
+    if (!current || !baseline || !(category in current.values) || !(category in baseline.values)) return null;
+    if (current.basis !== "known" && (!current.valuation.categoryComplete[category] || !baseline.valuation.categoryComplete[category])) return null;
     function aggregate(point) {
       const map = new Map();
       for (const row of point.valuation.lines.filter(row => row.category === category)) {
-        const id = `${core.key(row)}:${row.houseRoomHrid || ""}`;
+        const id = `${core.key(row)}:${row.houseRoomHrid || row.abilityHrid || row.guildBuffHrid || ""}`;
         const previous = map.get(id);
-        map.set(id, { ...row, count: (previous?.count || 0) + row.count, value: (previous?.value || 0) + row.subtotal });
+        map.set(id, { ...row,
+          count: row.count == null || previous?.count === null ? null : (previous?.count || 0) + row.count,
+          value: row.subtotal == null || previous?.value === null ? null : (previous?.value || 0) + row.subtotal });
       }
       return map;
     }
     const now = aggregate(current), before = aggregate(baseline);
     return [...new Set([...now.keys(), ...before.keys()])].map(id => {
       const a = now.get(id), b = before.get(id);
-      return { ...(a || b), currentCount: a?.count || 0, previousCount: b?.count || 0, current: a?.value || 0, previous: b?.value || 0,
-        ...change(a?.value || 0, b?.value || 0) };
-    }).filter(row => row.amount !== 0 || row.currentCount !== row.previousCount).sort((a, b) => Math.abs(b.amount) - Math.abs(a.amount));
+      const currentValue = a ? a.value : 0, previousValue = b ? b.value : 0;
+      return { ...(a || b), currentCount: a ? a.count : 0, previousCount: b ? b.count : 0, current: currentValue, previous: previousValue,
+        ...change(currentValue, previousValue) };
+    }).filter(row => row.amount !== 0 || row.currentCount !== row.previousCount).sort((a, b) => (b.amount == null ? -1 : Math.abs(b.amount)) - (a.amount == null ? -1 : Math.abs(a.amount)));
   }
   function range(points, days, endAt = points.at(-1)?.at) {
     if (days === "all") return points;
     return points.filter(point => dayNumber(point.at) >= dayNumber(endAt) - Number(days) + 1);
   }
-  api.history = Object.freeze({ categories, dayMs, dayNumber, dayKey, newer, summarize, change, build, comparison, itemChanges, range });
+  api.history = Object.freeze({ categories, dayMs, dayNumber, dayKey, newer, summarize, change, pointChange, build, buildSummaries, createBuilder, comparison, itemChanges, range });
+})(globalThis);
+
+
+// ---- source/assets/analysis.js ----
+(function initAssetAnalysis(root) {
+  "use strict";
+  const api = root.MWILayuAssets, { core, history } = api;
+  const databaseName = "mwi-assets-analysis", channelName = "mwi-assets:analysis:v1";
+  const categoryIds = Object.freeze(Object.keys(history.categories).filter(id => id !== "total"));
+  function categories(values = categoryIds) {
+    if (!Array.isArray(values) || !values.length || values.some(id => !categoryIds.includes(id))) throw new Error("请至少选择一个有效的资产类别");
+    return categoryIds.filter(id => values.includes(id));
+  }
+  function date(value) {
+    if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value) || !Number.isFinite(Date.parse(value)) || new Date(value).toISOString().slice(0, 10) !== value) throw new Error("请选择有效日期");
+    return value;
+  }
+  function text(value) {
+    if (typeof value !== "string" || value.length > 500) throw new Error("备注不能超过 500 字");
+    return value.trim();
+  }
+  // Derive view totals only; cached valuations, original prices and snapshots stay intact.
+  function select(model, chosen) {
+    const ids = categories(chosen), cache = new Map();
+    if (ids.length === categoryIds.length) return model;
+    const point = p => {
+      if (!p) return p;
+      if (!cache.has(p)) {
+        const values = ids.map(id => p.values[id]);
+        cache.set(p, { ...p, coverage: ids.join(","), values: { ...p.values, total: values.every(Number.isFinite) ? core.amount(values.reduce((sum, n) => sum + n, 0)) : null },
+          unpriced: p.unpricedByCategory ? ids.reduce((sum, id) => sum + (p.unpricedByCategory[id] || 0), 0) : p.valuation.lines.filter(row => ids.includes(row.category) && row.subtotal == null).length });
+      }
+      return cache.get(p);
+    };
+    const current = point(model.current), points = model.points.map(point);
+    const daily = model.daily.map((p, index) => {
+      const previous = model.daily[index - 1], now = point(p);
+      return { ...now, delta: previous && history.dayNumber(p.at) - history.dayNumber(previous.at) === 1 ? history.change(now.values.total, point(previous).values.total).amount : null };
+    });
+    const yesterday = daily.find(p => current && history.dayNumber(p.at) === history.dayNumber(current.at) - 1);
+    const recent = daily.filter(p => current && history.dayNumber(p.at) > history.dayNumber(current.at) - 7 && p.delta != null);
+    return { ...model, points, current, first: point(model.first), baseline: point(model.baseline), daily,
+      today: history.change(current?.values.total, yesterday?.values.total).amount,
+      average: recent.length ? recent.reduce((sum, p) => sum + p.delta, 0) / recent.length : null, averageDays: recent.length };
+  }
+  function open(indexedDB = root.indexedDB) {
+    return new Promise((resolve, reject) => {
+      const request = indexedDB.open(databaseName, 1); let blocked = false;
+      request.onupgradeneeded = () => {
+        if (blocked) { request.transaction.abort(); return; }
+        request.result.createObjectStore("preferences", { keyPath: ["server", "characterId"] });
+        request.result.createObjectStore("notes", { keyPath: ["server", "characterId", "date"] }).createIndex("scope", ["server", "characterId"]);
+      };
+      request.onsuccess = () => { const db = request.result; if (blocked) { db.close(); return; } db.onversionchange = () => db.close(); resolve(db); };
+      request.onerror = () => reject(request.error);
+      request.onblocked = () => { blocked = true; reject(new Error("备注数据库被其他页签占用，请关闭旧页签后重试")); };
+    });
+  }
+  function transaction(db, names, mode, run) {
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(names, mode); let result, failure;
+      const fail = error => { failure = error; tx.abort(); };
+      tx.oncomplete = () => resolve(result); tx.onerror = () => {};
+      tx.onabort = () => reject(failure || tx.error || new Error("备注保存事务中止"));
+      try { run(tx, value => { result = value; }, fail); } catch (error) { fail(error); }
+    });
+  }
+  function read(db, owner) {
+    const scope = core.scope(owner), key = [scope.server, scope.characterId];
+    return transaction(db, ["preferences", "notes"], "readonly", (tx, done, fail) => {
+      const result = { categories: [...categoryIds], notes: [] };
+      const pref = tx.objectStore("preferences").get(key);
+      pref.onsuccess = () => { try { if (pref.result) result.categories = categories(pref.result.categories); } catch (error) { fail(error); } };
+      const notes = tx.objectStore("notes").index("scope").getAll(key);
+      notes.onsuccess = () => { result.notes = notes.result.sort((a, b) => a.date.localeCompare(b.date)); };
+      done(result);
+    });
+  }
+  function saveCategories(db, owner, values) {
+    const scope = core.scope(owner), selected = categories(values);
+    return transaction(db, ["preferences"], "readwrite", (tx, done) => {
+      tx.objectStore("preferences").put({ ...scope, categories: selected }); done(selected);
+    });
+  }
+  function saveNote(db, owner, day, value, expectedRevision = null) {
+    const scope = core.scope(owner), cleanDate = date(day), cleanText = text(value);
+    return transaction(db, ["notes"], "readwrite", (tx, done, fail) => {
+      const notes = tx.objectStore("notes"), key = [scope.server, scope.characterId, cleanDate], request = notes.get(key);
+      request.onsuccess = () => {
+        if ((request.result?.revision ?? null) !== expectedRevision) { fail(new Error("该日备注已在其他页面更改，请先重新载入备注；当前草稿仍保留")); return; }
+        const record = { ...scope, date: cleanDate, text: cleanText, revision: root.crypto.randomUUID() };
+        if (cleanText) notes.put(record); else notes.delete(key);
+        done(cleanText ? record : null);
+      };
+    });
+  }
+  function validateBackup(data, owner) {
+    const scope = core.scope(owner), incoming = core.scope(data?.scope);
+    if (data?.protocol !== "mwi-assets-notes" || data.version !== 1 || scope.server !== incoming.server || scope.characterId !== incoming.characterId) throw new Error("请选择当前服务器、当前角色的备注备份（版本 1）");
+    if (!Array.isArray(data.notes) || data.notes.length > 10000) throw new Error("备注备份格式无效或超过 10000 条");
+    const seen = new Set();
+    return data.notes.map(row => {
+      const day = date(row?.date), content = text(row?.text);
+      if (!content || seen.has(day)) throw new Error("备注备份包含空白内容或重复日期");
+      seen.add(day); return { ...scope, date: day, text: content };
+    });
+  }
+  async function exportNotes(db, owner) {
+    const scope = core.scope(owner), { notes } = await read(db, scope);
+    return { protocol: "mwi-assets-notes", version: 1, scope, notes: notes.map(({ date, text }) => ({ date, text })) };
+  }
+  function importNotes(db, owner, data) {
+    const rows = validateBackup(data, owner);
+    return transaction(db, ["notes"], "readwrite", (tx, done) => {
+      const notes = tx.objectStore("notes"), result = { added: 0, skipped: 0 };
+      for (const row of rows) {
+        const request = notes.get([row.server, row.characterId, row.date]);
+        request.onsuccess = () => { if (request.result) result.skipped++; else { notes.put({ ...row, revision: root.crypto.randomUUID() }); result.added++; } };
+      }
+      done(result);
+    });
+  }
+  function connect(callback) {
+    const receive = () => callback();
+    let channel = null;
+    try { if (typeof root.BroadcastChannel === "function") { channel = new root.BroadcastChannel(channelName); channel.onmessage = receive; } } catch {}
+    root.addEventListener(channelName, receive);
+    return { announce() { channel?.postMessage(null); root.dispatchEvent(new root.Event(channelName)); },
+      close() { root.removeEventListener(channelName, receive); channel?.close(); } };
+  }
+  api.analysis = Object.freeze({ databaseName, categoryIds, categories, date, text, select, open, read, saveCategories, saveNote, validateBackup, exportNotes, importNotes, connect });
 })(globalThis);
 
 
@@ -303,42 +608,190 @@ SOFTWARE.
   "use strict";
   const api = root.MWILayuAssets, core = api.core;
   const databaseName = "mwi-assets", channelName = "mwi-assets:changed:v1";
-  const dbVersion = 1, stores = ["rules", "snapshots", "heads", "leases"];
+  const dbVersion = 3, stores = ["rules", "snapshots", "heads", "leases", "contents", "summaries", "historyMeta"];
+  const maxDeltaDepth = 31, summaryVersion = 1;
+  const pause = () => new Promise(resolve => root.setTimeout(resolve, 0));
   function open(indexedDB = root.indexedDB) {
     return new Promise((resolve, reject) => {
-      const request = indexedDB.open(databaseName, dbVersion);
-      request.onupgradeneeded = () => {
+      const request = indexedDB.open(databaseName, dbVersion); let blocked = false;
+      request.onupgradeneeded = event => {
+        if (blocked) { request.transaction.abort(); return; }
         const db = request.result;
-        db.createObjectStore("rules", { keyPath: "id" });
-        db.createObjectStore("snapshots", { keyPath: "id" }).createIndex("scope", ["server", "characterId"]);
-        db.createObjectStore("heads", { keyPath: ["server", "characterId"] });
-        db.createObjectStore("leases", { keyPath: "id" });
+        if (event.oldVersion < 1) {
+          db.createObjectStore("rules", { keyPath: "id" });
+          db.createObjectStore("snapshots", { keyPath: "id" }).createIndex("scope", ["server", "characterId"]);
+          db.createObjectStore("heads", { keyPath: ["server", "characterId"] });
+          db.createObjectStore("leases", { keyPath: "id" });
+        }
+        if (event.oldVersion < 2) db.createObjectStore("contents", { keyPath: "id" });
+        if (event.oldVersion < 3) {
+          request.transaction.objectStore("snapshots").createIndex("scopeTime", ["server", "characterId", "observedAt", "id"]);
+          db.createObjectStore("summaries", { keyPath: "id" }).createIndex("scope", ["server", "characterId"]);
+          db.createObjectStore("historyMeta", { keyPath: ["server", "characterId"] });
+        }
       };
-      request.onsuccess = () => { const db = request.result; db.onversionchange = () => db.close(); resolve(db); };
+      request.onsuccess = () => { const db = request.result; if (blocked) { db.close(); return; } db.onversionchange = () => db.close(); resolve(db); };
       request.onerror = () => reject(request.error);
-      request.onblocked = () => reject(new Error("资产数据库升级被其他页签占用，请关闭旧页签后重试"));
+      request.onblocked = () => { blocked = true; reject(new Error("资产数据库升级被其他页签占用，请关闭旧页签后重试")); };
     });
   }
   function transaction(db, names, mode, run) {
     return new Promise((resolve, reject) => {
-      const tx = db.transaction(names, mode); let result;
+      const tx = db.transaction(names, mode); let result, failure;
+      const fail = error => { failure = error; tx.abort(); };
       tx.oncomplete = () => resolve(result);
       tx.onerror = () => {}; // onabort owns failure; never report an uncommitted write as saved.
-      tx.onabort = () => reject(tx.error || new Error("资产数据事务中止"));
-      try { run(tx, value => { result = value; }); } catch (error) { tx.abort(); reject(error); }
+      tx.onabort = () => reject(failure || tx.error || new Error("资产数据事务中止"));
+      try { run(tx, value => { result = value; }, fail); } catch (error) { tx.abort(); reject(error); }
     });
   }
-  async function prepare(snapshot, config) {
+  async function prepare(snapshot, config, precomputedConfig = null) {
+    if (precomputedConfig && precomputedConfig.data === config && /^[a-f0-9]{64}$/.test(precomputedConfig.id || "")) {
+      return prepareRecord(snapshot, precomputedConfig);
+    }
     const cleanRules = core.rules(config), rulesId = await core.digest(cleanRules);
-    const clean = core.normalize({ ...snapshot, rulesId });
+    return prepareRecord(snapshot, { id: rulesId, data: cleanRules });
+  }
+  async function prepareRecord(snapshot, config) {
+    const rulesId = config.id, clean = core.normalize({ ...snapshot, rulesId });
     const fingerprint = await core.digest({ ...clean, observedAt: 0 });
     const id = await core.digest(clean);
-    return { record: { ...clean, id, fingerprint }, config: { id: rulesId, data: cleanRules } };
+    const record = { ...clean, id, fingerprint }, prepared = { record, config };
+    if (record.schema >= 3) {
+      const { items, rooms, listings, quotes, abilities, shrines, ...header } = record;
+      const data = { schema: record.schema, ...core.scope(record), rulesId, items, rooms, listings, quotes };
+      if (record.schema >= 4) Object.assign(data, { abilities, shrines });
+      prepared.content = { id: await core.digest(data), data };
+      prepared.storedRecord = { ...header, contentId: prepared.content.id };
+    }
+    return prepared;
   }
-  function savePrepared(db, prepared, importing = false) {
-    return transaction(db, ["rules", "snapshots", "heads"], "readwrite", (tx, done) => {
-      const { record, config } = prepared;
-      const heads = tx.objectStore("heads"), snapshots = tx.objectStore("snapshots");
+  function expand(record, content) {
+    if (record.schema < 3 && !own(record, "legacyContentId")) return record;
+    const id = record.schema >= 3 ? record.contentId : record.legacyContentId, data = content?.data;
+    if (!/^[a-f0-9]{64}$/.test(id || "") || content?.id !== id || data?.schema !== record.schema
+      || data.server !== record.server || data.characterId !== record.characterId || data.rulesId !== record.rulesId) throw new Error("资产内容缺失或角色、配置引用不一致");
+    const { contentId, legacyContentId, ...header } = record;
+    return { ...header, items: data.items, rooms: data.rooms, listings: data.listings, quotes: data.quotes,
+      ...(record.schema >= 4 ? { abilities: data.abilities, shrines: data.shrines } : {}) };
+  }
+  // Storage encoding is independent of the immutable logical snapshot/content hashes.
+  const fields = ["items", "rooms", "listings", "quotes", "abilities", "shrines"];
+  const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+  const own = (object, key) => Object.prototype.hasOwnProperty.call(object, key);
+  const identity = (row, field) => field === "items" ? row.stackKey || `${row.itemHrid}:${row.enhancementLevel}:${row.itemLocationHrid}:${row.id}`
+    : field === "listings" ? String(row.id) : row[{ rooms: "houseRoomHrid", abilities: "abilityHrid", shrines: "guildBuffHrid" }[field]];
+  function objectPatch(before, after) {
+    return { set: Object.fromEntries(Object.entries(after).filter(([key, value]) => !own(before, key) || !same(before[key], value))),
+      remove: Object.keys(before).filter(key => !own(after, key)) };
+  }
+  function arrayPatch(before, after, field) {
+    if (!Array.isArray(before) || !Array.isArray(after)) return { full: after };
+    const old = new Map(before.map((row, index) => [identity(row, field), index])), next = new Set(after.map(row => identity(row, field)));
+    // Ambiguous identities must retain their full error semantics, including order.
+    if (old.size !== before.length || next.size !== after.length) return { full: after };
+    const remove = before.flatMap((row, index) => next.has(identity(row, field)) ? [] : [index]);
+    const add = after.flatMap((row, index) => old.has(identity(row, field)) ? [] : [[index, row]]);
+    const removed = new Set(remove), rebuilt = before.filter((_, index) => !removed.has(index));
+    for (const [index, row] of add) rebuilt.splice(index, 0, row);
+    if (rebuilt.some((row, index) => identity(row, field) !== identity(after[index], field))) return { full: after };
+    const update = after.flatMap((row, index) => same(rebuilt[index], row) ? [] : [[index, objectPatch(rebuilt[index], row)]]);
+    return { remove, add, update };
+  }
+  function makePatch(before, after) {
+    return Object.fromEntries(fields.filter(field => own(after, field) && !same(before[field], after[field])).map(field =>
+      [field, field === "quotes" ? objectPatch(before[field], after[field]) : arrayPatch(before[field], after[field], field)]));
+  }
+  function applyObject(before, patch) {
+    if (!patch || !patch.set || typeof patch.set !== "object" || Array.isArray(patch.set) || !Array.isArray(patch.remove)
+      || Object.keys(patch.set).some(key => ["__proto__", "constructor", "prototype"].includes(key))) throw new Error("资产增量字段无效");
+    const result = { ...before, ...patch.set };
+    for (const key of patch.remove) { if (typeof key !== "string" || !own(before, key)) throw new Error("资产增量删除字段无效"); delete result[key]; }
+    return result;
+  }
+  function restoreContent(raw, base) {
+    if (!raw || raw.encoding !== "delta-v1" || !base?.data || raw.baseId !== base.id || !Number.isSafeInteger(raw.depth) || raw.depth < 1 || raw.depth > maxDeltaDepth
+      || raw.depth !== (base.depth || 0) + 1 || !raw.patch || typeof raw.patch !== "object" || Array.isArray(raw.patch)
+      || ["schema", "server", "characterId", "rulesId"].some(key => raw[key] !== base.data[key])) throw new Error("资产增量链或角色、配置引用无效");
+    const data = { ...base.data };
+    for (const [field, patch] of Object.entries(raw.patch)) {
+      if (!fields.includes(field)) throw new Error("资产增量包含未知字段");
+      if (field === "quotes") { data[field] = applyObject(data[field], patch); continue; }
+      if (own(patch, "full")) { data[field] = patch.full; continue; }
+      if (!Array.isArray(data[field]) || !Array.isArray(patch.remove) || !Array.isArray(patch.add) || !Array.isArray(patch.update)) throw new Error("资产增量清单无效");
+      const list = [...data[field]], removed = new Set(patch.remove), changed = new Set();
+      if (removed.size !== patch.remove.length || patch.remove.some(index => !Number.isSafeInteger(index) || index < 0 || index >= list.length)) throw new Error("资产增量移除位置无效");
+      for (const index of [...removed].sort((a, b) => b - a)) list.splice(index, 1);
+      let last = -1;
+      for (const pair of patch.add) {
+        if (!Array.isArray(pair) || pair.length !== 2 || !Number.isSafeInteger(pair[0]) || pair[0] <= last || pair[0] > list.length) throw new Error("资产增量新增位置无效");
+        last = pair[0]; list.splice(pair[0], 0, pair[1]);
+      }
+      for (const pair of patch.update) {
+        if (!Array.isArray(pair) || pair.length !== 2 || !Number.isSafeInteger(pair[0]) || pair[0] < 0 || pair[0] >= list.length || changed.has(pair[0])) throw new Error("资产增量更新位置无效");
+        changed.add(pair[0]); list[pair[0]] = applyObject(list[pair[0]], pair[1]);
+      }
+      data[field] = list;
+    }
+    return { id: raw.id, data, depth: raw.depth, checkpointAt: raw.checkpointAt };
+  }
+  function encodeContent(content, base, observedAt) {
+    const full = { ...content, checkpointAt: observedAt };
+    if (!base?.data || base.id === content.id || (base.depth || 0) >= maxDeltaDepth || observedAt - (base.checkpointAt || 0) >= 86400000
+      || ["schema", "server", "characterId", "rulesId"].some(key => base.data[key] !== content.data[key])) return full;
+    const delta = { id: content.id, encoding: "delta-v1", baseId: base.id, depth: (base.depth || 0) + 1, checkpointAt: base.checkpointAt,
+      schema: content.data.schema, ...core.scope(content.data), rulesId: content.data.rulesId, patch: makePatch(base.data, content.data) };
+    return JSON.stringify(delta).length < JSON.stringify(full).length * 0.8 ? delta : full;
+  }
+  function readContents(tx, records, done, fail) {
+    const ids = [...new Set(records.filter(row => row.schema >= 3 || row.legacyContentId).map(row => row.contentId || row.legacyContentId))], contents = new Map(), waiting = new Map(), raw = new Map();
+    contents.raw = raw;
+    if (!ids.length) { done(contents); return; }
+    let failed = false;
+    const abort = error => { if (!failed) { failed = true; fail(error); } };
+    function load(id, path, callback) {
+      if (failed) return;
+      if (!/^[a-f0-9]{64}$/.test(id || "") || path.has(id) || path.size > maxDeltaDepth) { abort(new Error("资产增量循环、深度或内容引用无效")); return; }
+      if (contents.has(id)) { callback(contents.get(id)); return; }
+      if (waiting.has(id)) { waiting.get(id).push(callback); return; }
+      waiting.set(id, [callback]);
+      const request = tx.objectStore("contents").get(id);
+      request.onsuccess = () => {
+        if (failed) return;
+        const value = request.result;
+        if (!value) { abort(new Error("资产内容缺失，历史记录未被删除；请从备份恢复")); return; }
+        raw.set(id, value);
+        const finish = expanded => { contents.set(id, expanded); const callbacks = waiting.get(id); waiting.delete(id); for (const next of callbacks) next(expanded); };
+        if (value.encoding) {
+          const nextPath = new Set(path); nextPath.add(id);
+          load(value.baseId, nextPath, base => { try { finish(restoreContent(value, base)); } catch (error) { abort(error); } });
+        } else finish(value);
+      };
+    }
+    let index = 0;
+    const next = () => { if (failed) return; if (index === ids.length) done(contents); else load(ids[index++], new Set(), next); };
+    next();
+  }
+  function summarize(record, config) {
+    const valuation = core.evaluate(record, config, "native"), unpricedByCategory = Object.fromEntries(Object.keys(valuation.totals).map(key => [key, 0]));
+    for (const line of valuation.lines) if (line.subtotal == null) unpricedByCategory[line.category]++;
+    return { id: record.id, ...core.scope(record), schema: record.schema, rulesId: record.rulesId, observedAt: record.observedAt,
+      version: summaryVersion, totals: valuation.totals, categoryComplete: valuation.categoryComplete, knownTotal: valuation.knownTotal,
+      complete: valuation.complete, unpriced: valuation.unpriced, unpricedByCategory, stale: valuation.stale };
+  }
+  function writePrepared(tx, prepared, writtenContents = null, content = prepared.content) {
+    tx.objectStore("rules").put(prepared.config);
+    if (prepared.content && !writtenContents?.has(prepared.content.id)) {
+      tx.objectStore("contents").put(content); writtenContents?.add(prepared.content.id);
+    }
+    tx.objectStore("snapshots").put(prepared.storedRecord || prepared.record);
+    if ([2, 3, 4].includes(prepared.record.schema)) tx.objectStore("summaries").put(prepared.summary || summarize(prepared.record, prepared.config.data));
+  }
+  function savePrepared(db, prepared, importing = false, sampling = null) {
+    if (sampling && (!Number.isFinite(sampling.intervalMs) || sampling.intervalMs < 60000)) throw new Error("无效的资产采样周期");
+    return transaction(db, stores.filter(name => name !== "leases"), "readwrite", (tx, done, fail) => {
+      const { record } = prepared;
+      const heads = tx.objectStore("heads");
       const request = heads.get([record.server, record.characterId]);
       request.onsuccess = () => {
         const previous = request.result;
@@ -346,51 +799,83 @@ SOFTWARE.
         const changed = !previous || previous.fingerprint !== record.fingerprint;
         const checkpoint = !previous || record.observedAt - previous.checkpointAt >= 300000;
         // Imports preserve history; live stale observations never replace a newer head.
-        const write = importing || newer && (changed || checkpoint);
-        if (write) { tx.objectStore("rules").put(config); snapshots.put(record); }
-        if (newer) heads.put({ server: record.server, characterId: record.characterId,
-          snapshotId: write ? record.id : previous.snapshotId, fingerprint: record.fingerprint,
-          observedAt: record.observedAt, checkpointAt: write ? record.observedAt : previous.checkpointAt });
-        done({ saved: write, latest: newer, id: write ? record.id : previous?.snapshotId });
+        // Check the durable checkpoint inside the write transaction: reloads and
+        // competing clients cannot restart or bypass the sampling interval.
+        const due = !previous || record.observedAt - previous.checkpointAt >= sampling?.intervalMs;
+        const write = importing || newer && (sampling ? sampling.force || due : changed || checkpoint);
+        const finish = content => {
+          if (write) {
+            writePrepared(tx, prepared, null, content);
+            const meta = tx.objectStore("historyMeta").get([record.server, record.characterId]);
+            // The count below is repaired from indexes after any legacy import.
+            meta.onsuccess = () => { const value = meta.result; if (value?.complete) {
+              const count = tx.objectStore("snapshots").index("scope").count([record.server, record.characterId]);
+              count.onsuccess = () => tx.objectStore("historyMeta").put({ ...value, count: count.result });
+            } };
+          }
+          if (newer && (!sampling || write)) heads.put({ server: record.server, characterId: record.characterId,
+            snapshotId: write ? record.id : previous.snapshotId, fingerprint: record.fingerprint,
+            observedAt: record.observedAt, checkpointAt: write ? record.observedAt : previous.checkpointAt });
+          done({ saved: Boolean(write), latest: newer && (!sampling || Boolean(write)), id: write ? record.id : previous?.snapshotId, savedAt: write ? record.observedAt : previous?.checkpointAt });
+        };
+        if (!write || !prepared.content) { finish(prepared.content); return; }
+        const existing = tx.objectStore("contents").get(prepared.content.id);
+        existing.onsuccess = () => {
+          if (existing.result) { finish(existing.result); return; }
+          if (!previous) { finish(encodeContent(prepared.content, null, record.observedAt)); return; }
+          const prior = tx.objectStore("snapshots").get(previous.snapshotId);
+          prior.onsuccess = () => readContents(tx, prior.result ? [prior.result] : [], contents => {
+            try { finish(encodeContent(prepared.content, contents.get(prior.result?.contentId), record.observedAt)); } catch (error) { fail(error); }
+          }, fail);
+        };
       };
     });
   }
   async function readLatest(db, owner) {
     core.scope(owner);
-    return transaction(db, ["heads", "snapshots", "rules"], "readonly", (tx, done) => {
+    return transaction(db, ["heads", "snapshots", "rules", "contents"], "readonly", (tx, done, fail) => {
       const head = tx.objectStore("heads").get([owner.server, owner.characterId]);
       head.onsuccess = () => {
         if (!head.result) return done(null);
         const snapshot = tx.objectStore("snapshots").get(head.result.snapshotId);
         snapshot.onsuccess = () => {
           if (!snapshot.result) return done(null);
-          const config = tx.objectStore("rules").get(snapshot.result.rulesId);
-          config.onsuccess = () => done(config.result ? { snapshot: snapshot.result, config: config.result.data, observedAt: head.result.observedAt } : null);
+          readContents(tx, [snapshot.result], contents => {
+            let record;
+            try { record = expand(snapshot.result, contents.get(snapshot.result.contentId)); } catch (error) { fail(error); return; }
+            const config = tx.objectStore("rules").get(record.rulesId);
+            config.onsuccess = () => done(config.result ? { snapshot: record, config: config.result.data, observedAt: head.result.observedAt } : null);
+          }, fail);
         };
       };
     });
   }
-  function readHistory(db, owner) {
+  function readHistory(db, owner, options = {}) {
+    if (options.summaries) return readSummaries(db, owner, options);
     core.scope(owner);
-    // Stream records, retaining only the last observation per Shanghai calendar day.
-    // No schema upgrade: future standalone clients retain v1 access and full raw snapshots.
-    return transaction(db, ["snapshots", "rules"], "readonly", (tx, done) => {
-      const days = new Map(); let first = null, count = 0, legacyCount = 0;
+    // Read every saved sample; daily aggregation belongs only to daily statistics.
+    // Resolve shared content once per history read; sampling timestamps stay distinct.
+    return transaction(db, ["snapshots", "rules", "contents"], "readonly", (tx, done, fail) => {
+      const selected = []; let first = null, count = 0, legacyCount = 0;
       const request = tx.objectStore("snapshots").index("scope").openCursor([owner.server, owner.characterId]);
       request.onsuccess = () => {
         const cursor = request.result;
         if (cursor) {
           const row = cursor.value; count++;
-          if (row.schema !== 2) { legacyCount++; cursor.continue(); return; }
-          const day = api.history.dayKey(row.observedAt);
-          if (api.history.newer(row, days.get(day))) days.set(day, row);
+          if (![2, 3, 4].includes(row.schema)) { legacyCount++; cursor.continue(); return; }
+          selected.push(row);
           if (!first || row.observedAt < first.observedAt || row.observedAt === first.observedAt && row.id < first.id) first = row;
           cursor.continue(); return;
         }
-        const selected = [...days.values()].sort((a, b) => a.observedAt - b.observedAt), configs = new Map();
+        selected.sort((a, b) => a.observedAt - b.observedAt || a.id.localeCompare(b.id));
+        const configs = new Map();
         const ids = [...new Set([...selected, ...(first ? [first] : [])].map(row => row.rulesId))];
-        const finish = () => done({ count, legacyCount, entries: selected.map(snapshot => ({ snapshot, config: configs.get(snapshot.rulesId) || null })),
-          first: first ? { snapshot: first, config: configs.get(first.rulesId) || null } : null });
+        const finish = () => readContents(tx, selected, contents => {
+          try {
+            const entries = selected.map(record => ({ snapshot: expand(record, contents.get(record.contentId)), config: configs.get(record.rulesId) || null }));
+            done({ count, legacyCount, entries, first: entries[0] || null });
+          } catch (error) { fail(error); }
+        }, fail);
         if (!ids.length) return finish();
         for (const id of ids) {
           const rule = tx.objectStore("rules").get(id);
@@ -398,6 +883,89 @@ SOFTWARE.
         }
       };
     });
+  }
+  function readSnapshot(db, owner, id) {
+    core.scope(owner);
+    return transaction(db, ["snapshots", "rules", "contents"], "readonly", (tx, done, fail) => {
+      const request = tx.objectStore("snapshots").get(id);
+      request.onsuccess = () => {
+        const record = request.result;
+        if (!record || record.server !== owner.server || record.characterId !== owner.characterId) { fail(new Error("历史记录不存在或不属于当前角色")); return; }
+        readContents(tx, [record], contents => {
+          try {
+            const snapshot = expand(record, contents.get(record.contentId)), rule = tx.objectStore("rules").get(record.rulesId);
+            rule.onsuccess = () => { if (!rule.result) fail(new Error("历史估值规则缺失")); else done({ snapshot, config: rule.result.data }); };
+          } catch (error) { fail(error); }
+        }, fail);
+      };
+    });
+  }
+  async function readSummaries(db, owner, options) {
+    core.scope(owner);
+    // Old records are indexed in bounded batches; the original rows remain immutable.
+    const cancelled = () => { if (options.cancelled?.()) { const error = new Error("历史读取已取消"); error.name = "AbortError"; throw error; } };
+    const cached = await transaction(db, ["summaries", "historyMeta"], "readonly", (tx, done) => {
+      const summaries = tx.objectStore("summaries").index("scope").getAll([owner.server, owner.characterId]), meta = tx.objectStore("historyMeta").get([owner.server, owner.characterId]);
+      let value = null;
+      summaries.onsuccess = () => { value = summaries.result; if (meta.readyState === "done") done({ summaries: value, meta: meta.result }); };
+      meta.onsuccess = () => { if (value) done({ summaries: value, meta: meta.result }); };
+    });
+    cancelled();
+    const byId = new Map(cached.summaries.filter(row => row.version === summaryVersion).map(row => [row.id, row]));
+    const result = (count, legacyCount, complete) => ({ summaries: [...byId.values()].sort((a, b) => a.observedAt - b.observedAt || a.id.localeCompare(b.id)), count, legacyCount, complete, entries: [] });
+    if (cached.meta?.complete && byId.size + cached.meta.legacyCount === cached.meta.count) return result(cached.meta.count, cached.meta.legacyCount, true);
+    let after = null, count = 0, legacyCount = 0, batches = 0;
+    if (byId.size) options.onProgress?.(result(cached.meta?.count || byId.size, cached.meta?.legacyCount || 0, false));
+    for (;;) {
+      cancelled();
+      const batch = await transaction(db, ["snapshots", "contents", "rules"], "readonly", (tx, done, fail) => {
+        const rows = [], index = tx.objectStore("snapshots").index("scopeTime");
+        const range = root.IDBKeyRange.bound(after || [owner.server, owner.characterId, 0, ""], [owner.server, owner.characterId, Number.MAX_SAFE_INTEGER, "\uffff"], Boolean(after));
+        const cursor = index.openCursor(range);
+        const finish = () => {
+          const missing = rows.filter(row => [2, 3, 4].includes(row.schema) && !byId.has(row.id)), configs = new Map(), ids = [...new Set(missing.map(row => row.rulesId))];
+          const expandRows = () => readContents(tx, missing, contents => {
+            try { done({ rows, entries: missing.map(row => {
+              if (!configs.has(row.rulesId)) throw new Error("历史估值规则缺失");
+              return { snapshot: expand(row, contents.get(row.contentId)), config: configs.get(row.rulesId) };
+            }) }); } catch (error) { fail(error); }
+          }, fail);
+          if (!ids.length) { expandRows(); return; }
+          let remaining = ids.length;
+          for (const id of ids) { const req = tx.objectStore("rules").get(id); req.onsuccess = () => {
+            if (req.result) configs.set(id, req.result.data);
+            if (--remaining === 0) expandRows();
+          }; }
+        };
+        cursor.onsuccess = () => { const c = cursor.result; if (!c || rows.length === 32) { finish(); return; } rows.push(c.value); after = c.key; c.continue(); };
+      });
+      cancelled();
+      if (!batch.rows.length) break;
+      count += batch.rows.length; legacyCount += batch.rows.filter(row => ![2, 3, 4].includes(row.schema)).length;
+      const summaries = [];
+      for (let index = 0; index < batch.entries.length; index++) {
+        const entry = batch.entries[index], summary = summarize(entry.snapshot, entry.config); summaries.push(summary); byId.set(summary.id, summary);
+        if (index % 8 === 7) { await pause(); cancelled(); }
+      }
+      if (summaries.length) await transaction(db, ["summaries"], "readwrite", (tx, done) => { for (const row of summaries) tx.objectStore("summaries").put(row); done(); });
+      if (batches++ % 4 === 0) options.onProgress?.(result(count, legacyCount, false));
+      await pause();
+    }
+    cancelled();
+    // Serialize the final counts against concurrent captures/imports; incomplete
+    // scans never certify a cache as complete.
+    const meta = await transaction(db, ["snapshots", "summaries", "historyMeta"], "readwrite", (tx, done) => {
+      const total = tx.objectStore("snapshots").index("scope").count([owner.server, owner.characterId]);
+      const native = tx.objectStore("summaries").index("scope").count([owner.server, owner.characterId]);
+      const finish = () => { if (total.readyState !== "done" || native.readyState !== "done") return;
+        const value = { ...owner, count: total.result, legacyCount, complete: total.result === native.result + legacyCount };
+        tx.objectStore("historyMeta").put(value); done(value);
+      }; total.onsuccess = native.onsuccess = finish;
+    });
+    // Include samples written concurrently after the last scanned page.
+    const final = await transaction(db, ["summaries"], "readonly", (tx, done) => { const req = tx.objectStore("summaries").index("scope").getAll([owner.server, owner.characterId]); req.onsuccess = () => done(req.result); });
+    for (const row of final) if (row.version === summaryVersion) byId.set(row.id, row);
+    return result(meta.count, meta.legacyCount, meta.complete);
   }
   function lease(db, owner, scope, now = Date.now(), release = false) {
     return transaction(db, ["leases"], "readwrite", (tx, done) => {
@@ -414,44 +982,120 @@ SOFTWARE.
   }
   async function exportData(db, owner) {
     core.scope(owner);
-    return transaction(db, ["snapshots", "rules"], "readonly", (tx, done) => {
+    return transaction(db, ["snapshots", "rules", "contents"], "readonly", (tx, done, fail) => {
       const records = tx.objectStore("snapshots").index("scope").getAll([owner.server, owner.characterId], 10001);
       records.onsuccess = () => {
         if (records.result.length > 10000) { tx.abort(); return; }
         const configs = [], ids = [...new Set(records.result.map(row => row.rulesId))];
-        const finish = () => done({ protocol: core.protocol, version: core.version, scope: core.scope(owner), exportedAt: Date.now(), rules: configs, snapshots: records.result });
+        const finish = () => readContents(tx, records.result, contents => {
+          try {
+            for (const record of records.result) expand(record, contents.get(record.contentId));
+            done({ protocol: core.protocol, version: core.version, scope: core.scope(owner), exportedAt: Date.now(), rules: configs, snapshots: records.result, contents: [...contents.raw.values()] });
+          } catch (error) { fail(error); }
+        }, fail);
         if (!ids.length) return finish();
         for (const id of ids) { const request = tx.objectStore("rules").get(id); request.onsuccess = () => { configs.push(request.result); if (configs.length === ids.length) finish(); }; }
       };
     });
   }
   async function validateImport(data) {
-    if (data?.protocol !== core.protocol || ![1, 2].includes(data.version) || !Array.isArray(data.rules) || data.rules.length > 1000 || !Array.isArray(data.snapshots) || data.snapshots.length > 10000) throw new Error("不支持的资产备份格式或版本");
-    const owner = core.scope(data.scope), configs = new Map(), prepared = [];
+    if (data?.protocol !== core.protocol || ![1, 2, 3, 4, 5, 6, 7].includes(data.version) || !Array.isArray(data.rules) || data.rules.length > 1000 || !Array.isArray(data.snapshots) || data.snapshots.length > 10000) throw new Error("不支持的资产备份格式或版本");
+    if (data.version >= 3 && (!Array.isArray(data.contents) || data.contents.length > 10000)) throw new Error("不支持的共享资产内容格式或数量");
+    const owner = core.scope(data.scope), configs = new Map(), contents = new Map(), prepared = [];
+    const rawContents = new Map();
+    for (const content of data.version >= 3 ? data.contents : []) {
+      if (!content || !/^[a-f0-9]{64}$/.test(content.id || "") || rawContents.has(content.id) || content.encoding && data.version < 6) throw new Error("共享资产内容校验失败");
+      rawContents.set(content.id, content);
+    }
+    async function resolve(id, path = new Set()) {
+      if (path.has(id) || path.size > maxDeltaDepth) throw new Error("共享资产增量循环或过深");
+      if (contents.has(id)) return contents.get(id);
+      const raw = rawContents.get(id); if (!raw) throw new Error("共享资产内容缺失");
+      const next = new Set(path); next.add(id);
+      const content = raw.encoding ? restoreContent(raw, await resolve(raw.baseId, next)) : raw;
+      if (!content.data || !(data.version >= 7 ? [1, 2, 3, 4] : [3, 4]).includes(content.data.schema) || content.data.server !== owner.server || content.data.characterId !== owner.characterId || await core.digest(content.data) !== id) throw new Error("共享资产内容校验失败");
+      contents.set(id, content); return content;
+    }
+    for (const id of rawContents.keys()) await resolve(id);
     for (const rule of data.rules) {
-      if (rule?.data?.schema !== 1) throw new Error("不支持的资产配置版本");
+      if (![1, 2, 3].includes(rule?.data?.schema) || rule?.data?.schema === 3 && data.version < 5) throw new Error("不支持的资产配置版本");
       const clean = core.rules(rule.data), id = await core.digest(clean);
       if (id !== rule.id) throw new Error("资产配置校验失败");
       configs.set(id, clean);
     }
     for (const snapshot of data.snapshots) {
-      if (snapshot.schema > data.version) throw new Error("备份与快照版本不一致");
+      if (snapshot.schema > data.version || own(snapshot, "legacyContentId") && (data.version < 7 || snapshot.schema >= 3 || !/^[a-f0-9]{64}$/.test(snapshot.legacyContentId))) throw new Error("备份与快照版本不一致");
       if (snapshot.server !== owner.server || snapshot.characterId !== owner.characterId || !configs.has(snapshot.rulesId)) throw new Error("备份角色或配置引用不一致");
-      const entry = await prepare(snapshot, configs.get(snapshot.rulesId));
-      if (entry.record.id !== snapshot.id || entry.record.fingerprint !== snapshot.fingerprint) throw new Error("资产快照校验失败");
+      const entry = await prepareRecord(expand(snapshot, contents.get(snapshot.contentId || snapshot.legacyContentId)), { id: snapshot.rulesId, data: configs.get(snapshot.rulesId) });
+      if (entry.record.id !== snapshot.id || entry.record.fingerprint !== snapshot.fingerprint
+        || snapshot.schema >= 3 && entry.content.id !== snapshot.contentId) throw new Error("资产快照校验失败");
+      if ([2, 3, 4].includes(entry.record.schema)) entry.summary = summarize(entry.record, entry.config.data);
       prepared.push(entry);
+      if (prepared.length % 16 === 0) await pause();
     }
-    return { owner, prepared };
+    return { owner, prepared, contents: rawContents, expandedContents: contents };
+  }
+  async function compactBackup(data) {
+    if (data?.compression || data?.snapshots?.some(record => own(record, "legacyContentId"))) throw new Error("请选择尚未压缩的资产备份");
+    const { expandedContents } = await validateImport(data), contents = new Map(), expanded = new Map(), snapshots = [...data.snapshots];
+    let base = null;
+    const ordered = data.snapshots.map((record, index) => ({ record, index })).sort((a, b) => a.record.observedAt - b.record.observedAt || a.index - b.index);
+    for (let index = 0; index < ordered.length; index++) {
+      const { record, index: position } = ordered[index];
+      let content;
+      if (record.schema >= 3) content = expandedContents.get(record.contentId);
+      else {
+        const body = { schema: record.schema, ...core.scope(record), rulesId: record.rulesId };
+        for (const field of fields) if (own(record, field)) body[field] = record[field];
+        const id = await core.digest(body), header = { ...record };
+        for (const field of fields) delete header[field];
+        snapshots[position] = { ...header, legacyContentId: id }; content = { id, data: body };
+      }
+      if (!contents.has(content.id)) {
+        const raw = encodeContent({ id: content.id, data: content.data }, base, record.observedAt);
+        contents.set(content.id, raw); expanded.set(content.id, raw.encoding ? restoreContent(raw, base) : raw);
+      }
+      base = expanded.get(content.id);
+      if (index % 16 === 15) await pause();
+    }
+    // Preserve even original contents that have no direct sampling reference.
+    for (const [id, value] of expandedContents) if (!contents.has(id)) contents.set(id, { id, data: value.data });
+    const originalContents = (data.contents || []).map(({ data: body, ...descriptor }) => descriptor);
+    return { ...data, version: 7, snapshots, contents: [...contents.values()], compression: {
+      encoding: "lossless-history-v1", sourceVersion: data.version, hadContents: own(data, "contents"), originalContents } };
+  }
+  async function restoreBackup(data) {
+    const descriptor = data?.compression;
+    if (data?.version !== 7 || descriptor?.encoding !== "lossless-history-v1" || ![1, 2, 3, 4, 5, 6, 7].includes(descriptor.sourceVersion)
+      || typeof descriptor.hadContents !== "boolean" || !Array.isArray(descriptor.originalContents)) throw new Error("不支持的无损压缩备份描述");
+    const { expandedContents } = await validateImport(data), { compression, ...restored } = data;
+    restored.version = descriptor.sourceVersion;
+    restored.snapshots = data.snapshots.map(record => record.schema < 3 && record.legacyContentId ? expand(record, expandedContents.get(record.legacyContentId)) : record);
+    if (descriptor.hadContents) restored.contents = descriptor.originalContents.map(raw => {
+      const content = expandedContents.get(raw.id); if (!content) throw new Error("原始共享内容缺失");
+      return raw.encoding ? raw : { ...raw, data: content.data };
+    });
+    else delete restored.contents;
+    return restored;
   }
   async function importData(db, data) {
-    const { owner, prepared } = await validateImport(data);
+    const { owner, prepared, contents, expandedContents } = await validateImport(data);
     // One atomic merge: failed import cannot leave half a history or a broken head.
-    await transaction(db, ["rules", "snapshots", "heads"], "readwrite", (tx, done) => {
+    await transaction(db, stores.filter(name => name !== "leases"), "readwrite", (tx, done) => {
+      for (const [id, content] of contents) {
+        // Legacy transport content expands back to the original schema 1/2 row;
+        // it must not leave unused copies in the live shared-content store.
+        if (expandedContents.get(id).data.schema < 3) continue;
+        const request = tx.objectStore("contents").get(id);
+        request.onsuccess = () => { if (!request.result) tx.objectStore("contents").put(content); };
+      }
+      tx.objectStore("historyMeta").delete([owner.server, owner.characterId]);
       const request = tx.objectStore("heads").get([owner.server, owner.characterId]);
       request.onsuccess = () => {
-        let head = request.result;
-        for (const { record, config } of prepared) {
-          tx.objectStore("rules").put(config); tx.objectStore("snapshots").put(record);
+        let head = request.result; const writtenContents = new Set(contents.keys());
+        for (const entry of prepared) {
+          const { record } = entry;
+          writePrepared(tx, entry, writtenContents);
           if (!head || record.observedAt > head.observedAt || record.observedAt === head.observedAt && record.id > head.snapshotId) head = {
             ...owner, snapshotId: record.id, fingerprint: record.fingerprint, observedAt: record.observedAt, checkpointAt: record.observedAt };
         }
@@ -471,7 +1115,27 @@ SOFTWARE.
       close() { channel?.close(); channel = null; root.document?.removeEventListener(channelName, receive); }
     };
   }
-  api.store = Object.freeze({ databaseName, dbVersion, stores, channelName, open, prepare, savePrepared, readLatest, readHistory, lease, exportData, validateImport, importData, connect });
+  api.store = Object.freeze({ databaseName, dbVersion, stores, channelName, open, prepare, savePrepared, readLatest, readSnapshot, readHistory, summarize, encoding: Object.freeze({ encodeContent, restoreContent, maxDeltaDepth }), lease, exportData, validateImport, compactBackup, restoreBackup, importData, connect });
+})(globalThis);
+
+
+// ---- source/assets/sampling.js ----
+(function initAssetSampling(root) {
+  "use strict";
+  const key = "mwi-assets:sampling:v1", defaultMinutes = 30;
+  function valid(minutes) { return Number.isInteger(minutes) && minutes >= 1 && minutes <= 1440; }
+  function read() {
+    try {
+      const value = JSON.parse(root.localStorage.getItem(key));
+      return value?.version === 1 && valid(value.minutes) ? value.minutes : defaultMinutes;
+    } catch (_) { return defaultMinutes; }
+  }
+  function save(minutes) {
+    if (!valid(minutes)) throw new Error("请输入 1–1440 之间的整数分钟数。");
+    root.localStorage.setItem(key, JSON.stringify({ version: 1, minutes }));
+    return minutes;
+  }
+  root.MWILayuAssets.sampling = Object.freeze({ key, defaultMinutes, read, save });
 })(globalThis);
 
 
@@ -866,8 +1530,22 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
             const pick = (value, keys) => Object.fromEntries(keys.filter(key => value?.[key] === null ||
               typeof value?.[key] === "boolean" || typeof value?.[key] === "number" && Number.isFinite(value[key]) ||
               typeof value?.[key] === "string" && value[key].length <= 200).map(key => [key, value[key]]));
+            // Only this controller's current character/guild, never a viewed profile.
+            const buffKeys = ["characterGuildBuffMap", "characterGuildBuffDict", "characterGuildBuffs", "characterGuildBuffLevelMap", "characterGuildBuffLevelDict",
+              "guildBuffLevelMap", "guildBuffLevelDict", "guildBuffLevels", "guildBuffMap", "guildBuffDict"];
+            let buffs = null;
+            for (const source of [state, state.character, state.guild]) {
+              if (!source) continue;
+              const name = buffKeys.find(key => source[key] != null && typeof source[key] === "object");
+              if (name) { buffs = source[name]; break; }
+            }
+            const levels = (source, hrid) => rows(source)?.map(([key, row]) => ({
+              [hrid]: row?.[hrid] || row?.hrid || key, level: typeof row === "number" ? row : row?.level ?? row?.currentLevel
+            })) ?? null;
             assetState = {
               characterId: state.character.id, observedAt: Date.now(),
+              abilities: levels(state.characterAbilityMap ?? state.characterAbilityDict ?? state.characterAbilities, "abilityHrid"),
+              shrines: buffs == null && (state.character.guildId === null || state.character.guildId === 0) ? [] : levels(buffs, "guildBuffHrid"),
               items: rows(state.characterItemMap)?.map(([key, item]) => ({ ...pick(item,
                 ["id", "itemHrid", "itemLocationHrid", "enhancementLevel", "count"]), stackKey: String(key).slice(0, 200) })) ?? null,
               rooms: rows(state.characterHouseRoomDict ?? state.characterHouseRoomMap)?.map(([key, room]) => ({
@@ -1071,6 +1749,21 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
     return counts.zh > counts.en ? "zh" : "en";
   }
 
+  function findPanelHost(tabBar) {
+    let branch = tabBar;
+    for (let depth = 0; depth < 12; depth += 1) {
+      const parent = branch?.parentElement;
+      if (!parent || /^(BODY|HTML|MAIN)$/.test(parent.tagName || "")) return null;
+      if (/tabPanelsContainer/.test(String(parent.className))) return null;
+      const hosts = Array.from(parent.children || []).filter(
+        (node) => node !== branch && /tabPanelsContainer/.test(String(node.className))
+      );
+      if (hosts.length) return hosts.length === 1 ? hosts[0] : null;
+      branch = parent;
+    }
+    return null;
+  }
+
   function findSidebarIntegration(documentRef, preferredLanguage) {
     if (!documentRef || typeof documentRef.getElementsByTagName !== "function") return null;
     let best = null;
@@ -1086,11 +1779,7 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
         ? ["Inventory", "库存"]
         : ["库存", "Inventory"];
       const prototype = recognized.find((tab) => prototypeLabels.includes(tab.label)) || recognized[0];
-      const tabsRoot = candidate.parentElement?.parentElement?.parentElement;
-      const sidebar = tabsRoot?.parentElement;
-      const panelHost = sidebar && Array.from(sidebar.children || []).find(
-        (node) => node !== tabsRoot && /tabPanelsContainer/.test(String(node.className))
-      );
+      const panelHost = findPanelHost(candidate);
       if (!panelHost) continue;
       const rect = typeof candidate.getBoundingClientRect === "function"
         ? candidate.getBoundingClientRect()
@@ -1129,6 +1818,7 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
     let staleTabWasSelected = false;
     for (const candidate of Array.from(found?.tabBar?.children || [])) {
       if (candidate === currentTab || !ownsTab(candidate)) continue;
+      if (candidate.dataset.mwiGitSuperseded === "true" && candidate.hidden) continue;
       staleTabWasSelected ||= !candidate.hidden && (candidate.classList?.contains?.("Mui-selected") ||
         candidate.getAttribute?.("aria-selected") === "true");
       candidate.classList?.remove?.("Mui-selected");
@@ -1140,6 +1830,7 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
     }
     for (const candidate of Array.from(found?.panelHost?.children || [])) {
       if (candidate === currentPanel || !ownsPanel(candidate)) continue;
+      if (candidate.dataset.mwiGitSuperseded === "true" && candidate.hidden) continue;
       candidate.setAttribute?.("aria-hidden", "true");
       candidate.dataset.mwiGitSuperseded = "true";
       candidate.hidden = true;
@@ -1165,14 +1856,17 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
     const ownsTab = options.isOwnedTab || isOwnedTab;
     const ownsPanel = options.isOwnedPanel || isOwnedPanel;
     const tabMarker = options.tabMarker || "mwiGitTab";
-    const displayKey = options.displayKey || "mwiGitPreviousDisplay";
     let integration = null;
     let tab = null;
-    let hiddenNodes = [];
+    const hiddenNodes = new Map();
     let observer = null;
     let scheduled = 0;
     let active = false;
     let destroyed = false;
+    let started = false;
+    let interval = null;
+    let scannedAt = -Infinity;
+    let observedRoot = null;
     const activationCoordinator = createDocumentActivationCoordinator(root, options.owner || app.config.appId, hide);
 
     function isPrimaryAction(event) {
@@ -1195,13 +1889,61 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
       if (clicked && clicked !== tab && isAvailable(clicked)) hide();
     }
 
-    function restoreHiddenNodes() {
-      for (const node of hiddenNodes) {
-        if (!node.isConnected) continue;
-        node.style.display = node.dataset[displayKey] || "";
-        delete node.dataset[displayKey];
+    function isSelected(node) {
+      return node?.getAttribute("aria-selected") === "true" || node?.classList.contains("Mui-selected");
+    }
+
+    function otherSelected(bar) {
+      return Array.from(bar?.children || []).some((node) => node !== tab && !node.hidden && isSelected(node));
+    }
+
+    function ownsSelection() {
+      return tab?.getAttribute("aria-selected") === "true" && tab.classList.contains("Mui-selected");
+    }
+
+    function captureSiblings() {
+      const siblings = new Set(integration.panelHost.children);
+      for (const [node, previous] of hiddenNodes) {
+        if (siblings.has(node)) continue;
+        restoreDisplay(node, previous);
+        hiddenNodes.delete(node);
       }
-      hiddenNodes = [];
+      for (const node of siblings) {
+        if (node === panel.element || hiddenNodes.has(node) || !node.style) continue;
+        hiddenNodes.set(node, {
+          value: node.style.getPropertyValue("display"),
+          priority: node.style.getPropertyPriority("display")
+        });
+        node.style.setProperty("display", "none", "important");
+      }
+    }
+
+    function restoreDisplay(node, previous) {
+      // Do not overwrite a later visibility decision made by another plugin.
+      if (node.style.getPropertyValue("display") !== "none" ||
+        node.style.getPropertyPriority("display") !== "important") return;
+      if (previous.value) node.style.setProperty("display", previous.value, previous.priority);
+      else node.style.removeProperty("display");
+    }
+
+    function restoreHiddenNodes() {
+      for (const [node, previous] of hiddenNodes) restoreDisplay(node, previous);
+      hiddenNodes.clear();
+    }
+
+    function sync() {
+      if (!active) return false;
+      if (!ownsSelection() || otherSelected(integration?.tabBar)) {
+        hide();
+        return false;
+      }
+      captureSiblings();
+      // Keep the same content, scroll and drafts after a delayed visibility write.
+      for (const node of [integration.panelHost, panel.element]) {
+        if (node.hidden) node.hidden = false;
+        if (node.style.getPropertyValue("display") === "none") node.style.removeProperty("display");
+      }
+      return true;
     }
 
     function hide() {
@@ -1214,15 +1956,12 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
       restoreHiddenNodes();
     }
 
-    function show() {
+    function show(resume = false) {
       if (!integration || !tab?.isConnected || !panel.isNativeMounted()) return false;
+      if (active && sync()) return true;
       activationCoordinator.announce();
       hide();
-      hiddenNodes = Array.from(integration.panelHost.children || []).filter((node) => node !== panel.element);
-      for (const node of hiddenNodes) {
-        node.dataset[displayKey] = node.style.display;
-        node.style.display = "none";
-      }
+      captureSiblings();
       for (const nativeTab of Array.from(integration.tabBar.children || [])) {
         nativeTab.classList.remove("Mui-selected");
         nativeTab.setAttribute("aria-selected", "false");
@@ -1230,7 +1969,9 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
       tab.classList.add("Mui-selected");
       tab.setAttribute("aria-selected", "true");
       active = true;
-      panel.openNative();
+      if (resume && panel.resumeNative) panel.resumeNative();
+      else panel.openNative();
+      sync();
       return true;
     }
 
@@ -1247,6 +1988,7 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
         integration &&
         tab?.isConnected &&
         tab.parentElement === found.tabBar &&
+        panel.isNativeMounted() &&
         panel.element.isConnected &&
         panel.element.parentElement === found.panelHost
       );
@@ -1254,19 +1996,26 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
 
     function ensure() {
       if (destroyed) return false;
-      const found = findSidebarIntegration(root.document, i18n.language);
-      if (!found) {
-        if (integration && (!tab?.isConnected || !panel.isNativeMounted())) clearMount();
-        return false;
-      }
+      if (active && (otherSelected(integration?.tabBar) || (tab?.isConnected && !ownsSelection()))) hide();
+      const now = Date.now();
+      const valid = integration?.tabBar.isConnected && integration.panelHost.isConnected &&
+        integration.tabPrototype.parentElement === integration.tabBar &&
+        findPanelHost(integration.tabBar) === integration.panelHost &&
+        integration.tabBar.getBoundingClientRect().width > 0;
+      const found = valid && now - scannedAt < 30000 ? integration : findSidebarIntegration(root.document, i18n.language);
+      if (found !== integration || !valid || now - scannedAt >= 30000) scannedAt = now;
+      if (!found) return false;
+      watch(found);
       const staleTabWasSelected = suppressStaleMounts(found, tab, panel.element, ownsTab, ownsPanel);
       if (mountedIn(found)) {
         if (tab.textContent !== i18n.t("sidebar")) tab.textContent = i18n.t("sidebar");
         panel.disableFallback();
-        if (staleTabWasSelected) show();
+        if (staleTabWasSelected && !otherSelected(found.tabBar)) show();
+        else if (active) sync();
         return true;
       }
-      const reopen = active || staleTabWasSelected;
+      const resume = active;
+      const reopen = (resume || staleTabWasSelected) && !otherSelected(found.tabBar);
       if (tab?.isConnected && tab.parentElement === found.tabBar && ownsTab(tab)) {
         // MWITools may anchor P/L to Invite, so panel replacement must not move
         // or recreate the tab. Its document listeners retain this exact node.
@@ -1275,7 +2024,7 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
         tab.textContent = i18n.t("sidebar");
         panel.mountNative(found.panelHost, hide);
         panel.disableFallback();
-        if (reopen) show();
+        if (reopen) show(resume);
         return true;
       }
       clearMount();
@@ -1300,7 +2049,7 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
       panel.mountNative(found.panelHost, hide);
       suppressStaleMounts(found, tab, panel.element, ownsTab, ownsPanel);
       panel.disableFallback();
-      if (reopen) show();
+      if (reopen) show(resume);
       return true;
     }
 
@@ -1312,23 +2061,60 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
       }, 75);
     }
 
+    function relevantMutation(records) {
+      if (!integration || !mountedIn(integration) ||
+        hasVisibleStaleMounts(integration, tab, panel.element, ownsTab, ownsPanel)) return true;
+      return active && records.some(({ target }) => {
+        const node = target.nodeType === 1 ? target : target.parentElement;
+        return node === panel.element || node === integration.panelHost || node === integration.tabBar ||
+          node === tab || integration.tabBar.contains(node) || node?.contains(integration.tabBar);
+      });
+    }
+
+    let reconciling = false;
+    function watch(found) {
+      if (!observer || reconciling) return;
+      const localRoot = found?.panelHost.parentElement;
+      if (observedRoot === localRoot) return;
+      observedRoot = localRoot;
+      observer.disconnect();
+      // Global child-list observation catches a replaced sidebar; attribute
+      // observation stays within the sidebar instead of the full game DOM.
+      observer.observe(root.document.documentElement || root.document, { childList: true, subtree: true });
+      if (localRoot) observer.observe(localRoot, {
+        childList: true, subtree: true, attributes: true,
+        attributeFilter: ["hidden", "style", "class", "aria-selected"]
+      });
+    }
+
     function start() {
-      if (destroyed) return false;
+      if (destroyed || started) return false;
+      started = true;
       activationCoordinator.start();
       root.addEventListener?.("click", leaveForOtherTab, true);
+      root.addEventListener?.("pageshow", scheduleEnsure);
+      root.addEventListener?.("resize", scheduleEnsure, { passive: true });
+      root.document.addEventListener?.("visibilitychange", scheduleEnsure);
       const mounted = ensure();
       if (!mounted) scheduleEnsure();
-      if (typeof root.MutationObserver === "function" && !observer) {
-        observer = new root.MutationObserver(() => {
-          if (
-            !integration ||
-            !tab?.isConnected ||
-            !panel.isNativeMounted() ||
-            hasVisibleStaleMounts(integration, tab, panel.element, ownsTab, ownsPanel)
-          ) scheduleEnsure();
+      if (typeof root.MutationObserver === "function") {
+        observer = new root.MutationObserver((records) => {
+          if (!relevantMutation(records) || destroyed) return;
+          // Reconcile before paint; do not observe the display writes we own.
+          observer.disconnect();
+          reconciling = true;
+          try { ensure(); }
+          finally {
+            reconciling = false;
+            observedRoot = null;
+            if (!destroyed) watch(integration);
+          }
         });
-        observer.observe(root.document.documentElement || root.document, { childList: true, subtree: true });
+        watch(integration);
       }
+      // Timers can be suspended in background tabs; visibilitychange/pageshow
+      // also recover immediately when the browser resumes the page.
+      interval = root.setInterval(ensure, 3000);
       return mounted;
     }
 
@@ -1340,18 +2126,23 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
     }
 
     function destroy() {
+      if (destroyed) return;
       destroyed = true;
+      root.clearInterval(interval);
       if (scheduled) root.clearTimeout(scheduled);
       observer?.disconnect();
       observer = null;
       activationCoordinator.destroy();
       root.removeEventListener?.("click", leaveForOtherTab, true);
+      root.removeEventListener?.("pageshow", scheduleEnsure);
+      root.removeEventListener?.("resize", scheduleEnsure);
+      root.document.removeEventListener?.("visibilitychange", scheduleEnsure);
       clearMount();
     }
 
     function replacePanel(nextPanel) {
       if (destroyed || !nextPanel) return false;
-      const reopen = active;
+      const reopen = active && ownsSelection() && !otherSelected(integration?.tabBar);
       hide();
       panel = nextPanel;
       const mounted = ensure();
@@ -1382,122 +2173,723 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
 (function(root) {
   "use strict";
   const app = root.MWILayuAssetsPlugin;
+  const categoryColors = Object.freeze({
+    cash: "#dfc078",
+    inventory: "#91aafd",
+    equipped: "#b49bde",
+    other: "#c798b8",
+    market: "#6ed6a6",
+    houses: "#d6a184",
+    abilities: "#84c9d3",
+    shrines: "#e4b16a"
+  });
   const css = `.mwi-assets-panel {
- --assets-bg:#24253C; --assets-header:#141a24; --assets-surface:#182130; --assets-line:#263348;
- --assets-text:#f1f5f9; --assets-muted:#a0aec2; --assets-accent:#38bdf8;
+ --assets-bg:#0f1214; --assets-header:#13171a; --assets-surface:#171c20; --assets-raised:#1f262b; --assets-line:#2c353b;
+ --assets-text:#f2f6f4; --assets-muted:#b0c0ba; --assets-accent:#6ed6a6; --assets-unit:#a9c4ed;
  box-sizing:border-box; width:100%; min-width:0; max-width:100%; container:assets-workspace / inline-size; height:100%; min-height:600px;
- background:var(--assets-bg); color:var(--assets-text); font:12px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
- display:flex; flex-direction:column; position:relative; overflow:hidden; isolation:isolate; color-scheme:dark;
+ background:var(--assets-bg); color:var(--assets-text); font:15px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC",sans-serif;
+ display:flex; flex-direction:column; position:relative; overflow:hidden; isolation:isolate; color-scheme:dark; text-align:left;
 }
-.mwi-assets-panel *, .mwi-assets-panel *::before,.mwi-assets-panel *::after {box-sizing:border-box;}
-.mwi-assets-panel[hidden],.mwi-assets-panel [hidden] {display:none!important;}
-.mwi-assets-panel ::selection {background:#28506c;color:#fff;}
-.mwi-assets-panel * {scrollbar-color:#3b4966 #111722;scrollbar-width:thin;}
-.mwi-assets-panel button,.mwi-assets-panel input,.mwi-assets-panel select {font:inherit;color:inherit;}
-.mwi-assets-panel button {border:1px solid #33435c;background:#1e2636;border-radius:4px;padding:4px 8px;cursor:pointer;min-height:28px;}
-.mwi-assets-panel button:hover {background:#283448;border-color:#57718f;}
+.mwi-assets-panel *, .mwi-assets-panel *::before, .mwi-assets-panel *::after {box-sizing:border-box;}
+.mwi-assets-panel[hidden], .mwi-assets-panel [hidden] {display:none!important;}
+.mwi-assets-panel ::selection {background:#2d5442;color:#fff;}
+.mwi-assets-panel * {scrollbar-color:#52645e var(--assets-bg);scrollbar-width:thin;}
+.mwi-assets-panel button, .mwi-assets-panel input, .mwi-assets-panel textarea, .mwi-assets-panel select {font:inherit;color:inherit;}
+.mwi-assets-panel button {border:1px solid var(--assets-line);background:var(--assets-raised);border-radius:8px;padding:7px 13px;font-size:14px;cursor:pointer;min-height:36px;transition:background .15s ease-out,color .15s ease-out,border-color .15s ease-out;}
+.mwi-assets-panel button:hover {background:#29343a;border-color:#52645e;color:var(--assets-text);}
+.mwi-assets-panel button:active {background:#32423c;}
 .mwi-assets-panel button:disabled {opacity:.48;cursor:not-allowed;}
-.mwi-assets-panel button[aria-pressed=true] {color:#7dd3fc;border-color:#3980a6;background:#183349;}
-.mwi-assets-panel :is(button,input,select,summary,[tabindex]):focus-visible {outline:2px solid #38bdf8;outline-offset:2px;}
-.mwi-assets-panel input,.mwi-assets-panel select {background:#111722;border:1px solid #33435c;border-radius:4px;padding:4px 6px;min-height:28px;max-width:100%;caret-color:#38bdf8;}
-.mwi-assets-panel input::placeholder {color:#a0aec2;}
-.mwi-assets-panel input[type=checkbox] {accent-color:#0284c7;min-height:0;width:14px;height:14px;flex-shrink:0;}
-.mwi-assets-panel [aria-invalid=true] {border-color:#f87171!important;}
-.mwi-assets-panel h2 {font-size:14px;margin:0 0 8px;font-weight:650;}
-.mwi-assets-panel h3 {font-size:12px;margin:10px 0 6px;color:#cbd5e1;}
-.mwi-assets-panel p {margin:6px 0;color:var(--assets-muted);}
-.mwi-assets-panel p:empty,.mwi-assets-panel div[role=status]:empty {display:none;}
-.mwi-assets-panel summary {cursor:pointer;}
+.mwi-assets-panel button[aria-pressed=true] {color:#b8f7d6;border-color:#457059;background:#1f392d;font-weight:600;}
+.mwi-assets-panel :is(button,input,textarea,select,summary,[tabindex]):focus-visible {outline:2px solid var(--assets-accent);outline-offset:2px;}
+.mwi-assets-panel input, .mwi-assets-panel textarea, .mwi-assets-panel select {background:var(--assets-bg);border:1px solid #4d5d63;border-radius:7px;padding:7px 11px;font-size:14px;min-height:36px;max-width:100%;caret-color:var(--assets-accent);}
+.mwi-assets-panel input::placeholder, .mwi-assets-panel textarea::placeholder {color:#8fa19a;}
+.mwi-assets-panel [aria-invalid=true] {border-color:#f09e9b!important;}
+.mwi-assets-panel h2 {font-size:19px;line-height:1.35;margin:0;font-weight:650;letter-spacing:-.015em;}
+.mwi-assets-panel h3 {font-size:16px;line-height:1.4;margin:0;font-weight:600;color:var(--assets-text);}
+.mwi-assets-panel p {margin:6px 0;color:var(--assets-muted);max-width:74ch;}
+.mwi-assets-panel p:empty, .mwi-assets-panel div[role=status]:empty {display:none;}
+.mwi-assets-panel summary {cursor:pointer;color:var(--assets-muted);padding:8px 0;font-size:14px;user-select:none;}
+.mwi-assets-panel summary:hover {color:var(--assets-text);}
+
+/* Unified Game-Native Top Bar */
+.mwi-assets-panel .asset-header {display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px 16px;padding:12px 22px 8px;background:var(--assets-header);flex-shrink:0;}
+.mwi-assets-panel .asset-identity {display:flex;align-items:center;gap:10px;min-width:0;}
+.mwi-assets-panel .asset-identity-copy {display:flex;align-items:center;gap:10px;flex-wrap:wrap;min-width:0;}
+.mwi-assets-panel .asset-app-symbol {width:34px;height:34px;padding:7px;flex-shrink:0;border-radius:9px;background:#1c352b;color:var(--assets-accent);fill:none;stroke:currentColor;stroke-width:2.2;stroke-linecap:round;}
+.mwi-assets-panel .asset-status {display:inline-flex;align-items:center;gap:6px;color:#bde0cf;background:#192823;border:1px solid #2f473e;border-radius:999px;padding:3px 11px;font-size:13px;line-height:1.45;overflow-wrap:anywhere;}
+.mwi-assets-panel .asset-navigation {display:flex;flex-wrap:wrap;gap:6px;padding:2px 22px 11px;background:var(--assets-header);border-bottom:1px solid var(--assets-line);flex-shrink:0;}
+.mwi-assets-panel .asset-navigation button {border:1px solid #222a2f;background:#0d1012;color:var(--assets-muted);padding:6px 14px;min-height:34px;font-size:14px;border-radius:8px;}
+.mwi-assets-panel .asset-navigation button[aria-pressed=true] {color:#bcf7d8;background:#1e382c;border-color:#406853;font-weight:600;}
+.mwi-assets-panel .asset-navigation button:hover {color:var(--assets-text);background:#1b2428;}
+.mwi-assets-panel .asset-header-actions {display:flex;align-items:center;gap:10px;flex-shrink:0;}
+.mwi-assets-panel .asset-refresh-btn {background:var(--assets-accent);color:#0b2217;border-color:transparent;font-weight:650;padding:7px 15px;min-height:36px;font-size:14px;}
+.mwi-assets-panel .asset-refresh-btn:hover {background:#8ce4bb;color:#0b2217;border-color:transparent;}
+
+/* Main Scrollable Body */
+.mwi-assets-panel .asset-body {overflow:auto;min-height:0;flex:1;padding:18px 22px 26px;}
+.mwi-assets-panel .asset-warning {color:#f2d699;background:#312618;border:1px solid #6b522e;padding:11px 14px;border-radius:8px;font-size:14px;white-space:pre-line;overflow-wrap:anywhere;margin:0 0 14px;max-width:none;}
+.mwi-assets-panel .asset-empty {padding:22px 0;font-size:14px;}
+
+/* Dual-Core Hero Cockpit */
+.mwi-assets-panel .asset-overview {display:flex;flex-direction:column;gap:16px;min-width:0;}
+.mwi-assets-panel .asset-hero-split {display:grid;grid-template-columns:minmax(0,1.25fr) minmax(0,1fr);gap:16px;align-items:stretch;}
+.mwi-assets-panel .asset-hero-wealth {background:linear-gradient(145deg,#192823 0%,#161d20 58%,#171c20 100%);border:1px solid #335043;border-radius:12px;padding:18px 20px;display:flex;flex-direction:column;justify-content:space-between;gap:14px;min-width:0;}
+.mwi-assets-panel .asset-wealth-top {display:grid;grid-template-columns:minmax(0,1.28fr) minmax(210px,1fr);gap:14px;align-items:start;}
+.mwi-assets-panel .asset-metric {min-width:0;font-variant-numeric:tabular-nums;}
+.mwi-assets-panel .asset-summary {display:flex;flex-direction:column;align-items:flex-start;min-width:0;}
+.mwi-assets-panel .asset-summary h3, .mwi-assets-panel .asset-metric-label {display:flex;align-items:center;gap:7px;font-size:14px;line-height:1.4;font-weight:500;color:#c2d3cc;margin:0 0 6px;}
+.mwi-assets-panel .asset-metric>strong {display:block;font-size:clamp(24px,2.6cqi,33px);line-height:1.32;letter-spacing:-.02em;font-weight:700;overflow-wrap:anywhere;max-width:100%;}
+.mwi-assets-panel .asset-total {color:#f0fcf5;}
+.mwi-assets-panel .asset-total-marked {padding-bottom:18px;}
+.mwi-assets-panel .asset-total-separator {position:relative;display:inline-block;}
+.mwi-assets-panel .asset-total-separator[data-unit]::after {content:attr(data-unit) / "";position:absolute;top:100%;left:50%;transform:translateX(-50%);color:var(--assets-unit);font-size:12px;font-weight:500;line-height:15px;letter-spacing:0;pointer-events:none;user-select:none;}
+.mwi-assets-panel .asset-metric-scope {font-size:13px;color:var(--assets-muted);line-height:1.45;margin:6px 0 0;overflow-wrap:anywhere;}
+
+/* Wallet Callout (Cash + Active Market / Unclaimed) */
+.mwi-assets-panel .asset-wallet-card {background:#111619;border:1px solid #2b3b37;border-radius:10px;padding:12px 14px;display:flex;flex-direction:column;gap:8px;min-width:0;font-variant-numeric:tabular-nums;}
+.mwi-assets-panel .asset-cash-summary {padding:0;border:0;background:transparent;}
+.mwi-assets-panel .asset-cash-summary>strong {font-size:clamp(20px,2cqi,26px);color:#f7d98c;}
+.mwi-assets-panel .asset-market-mini {border-top:1px solid #23302d;padding-top:8px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;font-size:13px;color:var(--assets-muted);}
+.mwi-assets-panel .asset-market-mini button {border:0;background:transparent;padding:0;min-height:0;color:#9debc3;font-size:13px;font-weight:500;}
+.mwi-assets-panel .asset-market-mini button:hover {text-decoration:underline;background:transparent;}
+.mwi-assets-panel .asset-unclaimed-badge {color:#f7d58b;background:#342a17;border:1px solid #634f2a;padding:2px 7px;border-radius:5px;font-size:13px;font-weight:600;}
+
+/* Liquid vs Sunk DNA Bar & Category Breakdown */
+.mwi-assets-panel .asset-dna-section {border-top:1px solid #2a4037;padding-top:12px;display:flex;flex-direction:column;gap:10px;min-width:0;}
+.mwi-assets-panel .asset-dna-summary {display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px 12px;font-size:13px;font-variant-numeric:tabular-nums;}
+.mwi-assets-panel .asset-dna-liquid {color:#b8f5d6;font-weight:600;}
+.mwi-assets-panel .asset-dna-sunk-label {color:var(--assets-muted);}
+.mwi-assets-panel .asset-dna-track {height:12px;width:100%;border-radius:999px;background:#0c1012;border:1px solid #2a373c;padding:1px;display:flex;gap:1px;overflow:hidden;}
+.mwi-assets-panel .asset-dna-seg {height:100%;min-width:2px;}
+.mwi-assets-panel .asset-dna-seg-sunk {background-image:repeating-linear-gradient(-45deg,rgba(255,255,255,.2),rgba(255,255,255,.2) 3px,transparent 3px,transparent 6px);}
+.mwi-assets-panel .asset-allocation {display:flex;align-items:center;justify-content:space-between;gap:8px 14px;flex-wrap:wrap;font-size:13px;color:var(--assets-muted);font-variant-numeric:tabular-nums;}
+.mwi-assets-panel .asset-allocation-ring {width:44px;height:44px;border-radius:50%;display:grid;place-items:center;flex-shrink:0;background:var(--assets-line);}
+.mwi-assets-panel .asset-allocation-hole {width:28px;height:28px;border-radius:50%;background:#171e20;}
+.mwi-assets-panel .asset-allocation-label {display:flex;flex-direction:column;gap:1px;line-height:1.3;}
+.mwi-assets-panel .asset-allocation-label strong {font-size:14px;font-weight:650;color:var(--assets-text);}
+.mwi-assets-panel .asset-allocation-label span {font-size:13px;color:var(--assets-muted);}
+.mwi-assets-panel .asset-allocation-meta {display:flex;align-items:center;gap:10px;min-width:0;}
+.mwi-assets-panel .asset-allocation-largest {display:flex;align-items:baseline;gap:7px;flex-wrap:wrap;min-width:0;}
+.mwi-assets-panel .asset-allocation-largest>span:first-child, .mwi-assets-panel .asset-allocation-largest small {font-size:13px;color:var(--assets-muted);}
+.mwi-assets-panel .asset-allocation-largest>strong {font-size:14px;font-weight:650;color:var(--assets-text);}
+.mwi-assets-panel .asset-allocation-percent {font-size:14px;font-weight:650;color:var(--category-color);}
+.mwi-assets-panel .asset-distribution-list {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px 10px;}
+.mwi-assets-panel .asset-distribution-row {display:grid;grid-template-columns:minmax(0,1fr) auto auto;align-items:center;gap:4px 8px;width:100%;border:1px solid #222c30;border-radius:7px;background:rgba(15,19,22,.6);padding:7px 9px;min-height:36px;text-align:left;font-size:14px;font-variant-numeric:tabular-nums;}
+.mwi-assets-panel .asset-distribution-row:hover {background:#23322d;border-color:#3a5449;}
+.mwi-assets-panel .asset-distribution-row[data-zero="true"] {opacity:.58;}
+.mwi-assets-panel .asset-distribution-name {display:flex;align-items:center;gap:7px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:500;}
+.mwi-assets-panel .asset-distribution-name::before {content:"";width:8px;height:8px;border-radius:2px;flex-shrink:0;background:var(--category-color);}
+.mwi-assets-panel .asset-distribution-row strong {font-weight:600;text-align:right;overflow-wrap:anywhere;min-width:0;}
+.mwi-assets-panel .asset-share {text-align:right;color:var(--assets-muted);font-size:13px;min-width:44px;}
+.mwi-assets-panel .asset-distribution-track {grid-column:1/-1;height:3px;border-radius:999px;background:#101518;overflow:hidden;}
+.mwi-assets-panel .asset-distribution-track>span {display:block;height:100%;border-radius:999px;}
+
+/* Right Hero Core: Farming Speedometer & Lens Switcher */
+.mwi-assets-panel .asset-hero-lens {background:var(--assets-surface);border:1px solid var(--assets-line);border-radius:12px;padding:18px 20px;display:flex;flex-direction:column;justify-content:flex-start;gap:12px;min-width:0;}
+.mwi-assets-panel .asset-lens-header {display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;}
+.mwi-assets-panel .asset-lens-bar {display:flex;flex-wrap:wrap;gap:5px;padding:4px;background:#101417;border:1px solid #263036;border-radius:9px;}
+.mwi-assets-panel .asset-lens-bar button {flex:1 1 auto;padding:6px 10px;min-height:34px;font-size:14px;border-color:transparent;background:transparent;color:var(--assets-muted);}
+.mwi-assets-panel .asset-lens-bar button[aria-pressed=true] {background:#1e382c;border-color:#406853;color:#bcf7d8;font-weight:600;}
+.mwi-assets-panel .asset-history-stats {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;flex:1;align-items:stretch;}
+.mwi-assets-panel .asset-history-stats .asset-metric {background:#12171a;border:1px solid #263036;border-radius:10px;padding:14px;display:flex;flex-direction:column;justify-content:space-between;}
+.mwi-assets-panel .asset-history-stats .asset-metric>strong {font-size:clamp(20px,2cqi,26px);}
+.mwi-assets-panel .asset-stat-badges {display:flex;align-items:center;flex-wrap:wrap;gap:6px;margin-top:8px;}
+.mwi-assets-panel .asset-history-stats small {font-size:13px;font-weight:500;display:inline-block;padding:2px 7px;border-radius:5px;background:#21392d;color:#a6f0c9;}
+.mwi-assets-panel .asset-history-stats small.asset-down {background:#3f2627;color:#f7b1ae;}
+.mwi-assets-panel .asset-hourly-pill {font-size:13px;font-weight:500;color:#96ebd5;background:#172d2a;padding:2px 7px;border-radius:5px;}
+.mwi-assets-panel .asset-hourly-pill.asset-down {color:#f7b1ae;background:#382325;}
+.mwi-assets-panel .asset-up {color:var(--assets-accent);}
+.mwi-assets-panel .asset-down {color:#f09e9b;}
+.mwi-assets-panel .asset-analysis-strip {margin:0;min-width:0;}
+.mwi-assets-panel .asset-analysis-filter {font-size:13px;border-top:1px solid #252f35;padding-top:4px;margin-top:6px;}
+.mwi-assets-panel .asset-analysis-filter>summary {padding:4px 0;font-size:13px;color:#a5d1c0;}
+.mwi-assets-panel .asset-analysis-choices {display:flex;flex-wrap:wrap;gap:8px 16px;border:0;margin:6px 0;padding:0;min-width:0;font-size:14px;}
+.mwi-assets-panel .asset-analysis-choices legend {color:var(--assets-muted);margin-bottom:4px;font-size:13px;}
+.mwi-assets-panel .asset-analysis-choices label {display:flex;align-items:center;gap:6px;min-height:32px;cursor:pointer;}
+.mwi-assets-panel .asset-analysis-choices input {min-height:0;width:16px;height:16px;accent-color:var(--assets-accent);}
+.mwi-assets-panel .asset-analysis-selection {font-size:13px;margin:6px 0 0;color:#a6cbbe;}
+
+/* Full-Width Centerpiece Chart & Secondary Split Grid */
+.mwi-assets-panel .asset-history {width:100%;padding:20px 22px;}
+.mwi-assets-panel .asset-overview-grid {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;align-items:stretch;}
+.mwi-assets-panel .asset-overview-lower {align-items:start;}
+.mwi-assets-panel :is(.asset-history,.asset-ledger-card,.asset-holdings,.asset-notes-card,.asset-detail-view,.asset-progression-card,.asset-management-card,.asset-backup,.asset-docs-card) {background:var(--assets-surface);border:1px solid var(--assets-line);border-radius:12px;padding:18px 20px;min-width:0;}
+.mwi-assets-panel .asset-history {padding:20px 22px;border-color:#334840;}
+.mwi-assets-panel .asset-section-header {display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:12px;flex-wrap:wrap;}
+.mwi-assets-panel .asset-section-header>button {border:0;min-height:30px;padding:0;background:transparent;color:#a4e8c4;font-size:14px;font-weight:500;white-space:nowrap;}
+.mwi-assets-panel .asset-section-header>button:hover {text-decoration:underline;background:transparent;}
+
+/* Chart Card & Promoted Mode Switcher (Full-Width Hero Scale) */
+.mwi-assets-panel .asset-chart-header {display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px 16px;margin-bottom:10px;padding-bottom:10px;border-bottom:1px solid #252f35;}
+.mwi-assets-panel .asset-chart-top {display:flex;align-items:center;gap:14px;flex-wrap:wrap;}
+.mwi-assets-panel .asset-chart-top h3 {font-size:18px;font-weight:650;letter-spacing:-.01em;}
+.mwi-assets-panel .asset-chart-modes {display:flex;flex-wrap:wrap;gap:4px;padding:3px;background:#101417;border:1px solid #283339;border-radius:8px;}
+.mwi-assets-panel .asset-chart-modes button, .mwi-assets-panel .asset-chart-ranges button {font-size:14px;min-height:34px;padding:5px 12px;background:transparent;border-color:transparent;}
+.mwi-assets-panel .asset-chart-modes button[aria-pressed=true], .mwi-assets-panel .asset-chart-ranges button[aria-pressed=true] {background:#1e382c;color:#bcf7d8;border-color:#406853;font-weight:600;}
+.mwi-assets-panel .asset-history-toolbar {display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin:6px 0;}
+.mwi-assets-panel .asset-history-toolbar label {display:flex;gap:7px;align-items:center;flex-wrap:wrap;font-size:14px;}
+.mwi-assets-panel .asset-chart-ranges {margin:0;}
+.mwi-assets-panel .asset-history-stage {position:relative;margin-top:6px;width:100%;}
+.mwi-assets-panel .asset-history-chart {width:100%;height:420px;display:block;outline-offset:2px;touch-action:pan-y;cursor:crosshair;}
+.mwi-assets-panel .asset-history-stage-categories .asset-history-chart {height:450px;}
+.mwi-assets-panel .asset-history-tooltip {position:absolute;top:10px;z-index:2;width:max-content;max-width:calc(100% - 8px);padding:11px 14px;border:1px solid #52665f;border-radius:8px;background:#1c2924;box-shadow:0 8px 22px #0007;color:var(--assets-text);font-size:14px;line-height:1.65;font-variant-numeric:tabular-nums;pointer-events:none;}
+.mwi-assets-panel .asset-history-tooltip-time {color:var(--assets-muted);margin-bottom:4px;}
+.mwi-assets-panel .asset-history-tooltip-row {display:flex;justify-content:space-between;gap:16px;}
+.mwi-assets-panel .asset-history-tooltip-row>span {color:var(--assets-muted);}
+.mwi-assets-panel .asset-history-tooltip-row>strong {font-weight:600;text-align:right;overflow-wrap:anywhere;min-width:0;max-width:280px;white-space:pre-wrap;}
+.mwi-assets-panel .asset-history-range-summary {display:flex;align-items:flex-start;gap:14px;flex-wrap:wrap;margin:10px 0 6px;padding:12px 16px;border-radius:9px;background:#13231d;border:1px solid #335747;font-variant-numeric:tabular-nums;}
+.mwi-assets-panel .asset-history-range-summary>div {flex:1;min-width:0;}
+.mwi-assets-panel .asset-history-range-time {font-size:14px;overflow-wrap:anywhere;color:#c5ecdc;font-weight:500;}
+.mwi-assets-panel .asset-history-range-metrics {display:flex;flex-wrap:wrap;gap:12px 28px;margin-top:8px;}
+.mwi-assets-panel .asset-history-range-metrics>div {display:flex;flex-direction:column;gap:2px;min-width:0;}
+.mwi-assets-panel .asset-history-range-metrics span {font-size:13px;color:var(--assets-muted);}
+.mwi-assets-panel .asset-history-range-metrics strong {font-size:17px;font-weight:650;overflow-wrap:anywhere;}
+.mwi-assets-panel .asset-history-caption {min-height:26px;color:#c2d2cc;font-size:14px;line-height:1.55;font-variant-numeric:tabular-nums;margin:8px 0 0;overflow-wrap:anywhere;}
+.mwi-assets-panel .asset-history-muted {font-size:13px;line-height:1.65;color:var(--assets-muted);}
+.mwi-assets-panel .asset-history-legend {display:flex;flex-wrap:wrap;gap:6px;margin:6px 0;}
+.mwi-assets-panel .asset-history-legend:empty {display:none;}
+.mwi-assets-panel .asset-history-legend button::before {content:"";display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:6px;background:var(--series-color);}
+.mwi-assets-panel .asset-history>details {border-top:1px solid var(--assets-line);margin-top:8px;font-size:14px;}
+
+/* Right Stage: Live Delta Ledger */
+.mwi-assets-panel .asset-ledger-card {display:flex;flex-direction:column;justify-content:space-between;gap:10px;}
+.mwi-assets-panel .asset-ledger-baseline-note {font-size:13px;color:var(--assets-muted);padding:8px 11px;border-radius:7px;background:#12171a;border:1px solid #263036;font-variant-numeric:tabular-nums;margin-bottom:6px;}
+.mwi-assets-panel .asset-history-table {font:inherit;border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums;min-width:340px;font-size:14px;}
+.mwi-assets-panel .asset-history-table :is(td,th) {padding:9px 7px;text-align:right;border-bottom:1px solid #242d33;white-space:nowrap;}
+.mwi-assets-panel .asset-history-table :is(td,th):first-child {text-align:left;}
+.mwi-assets-panel .asset-history-table th {background:var(--assets-surface);color:var(--assets-muted);font-weight:500;font-size:13px;}
+.mwi-assets-panel .asset-history-table .asset-history-total {font-weight:650;background:#141e1a;}
+.mwi-assets-panel .asset-history-table td:first-child button {padding:4px 9px;min-height:30px;font-size:13px;background:#13191c;}
+.mwi-assets-panel .asset-history-scroll {overflow:auto;max-width:100%;max-height:360px;}
+.mwi-assets-panel .asset-history-diff {margin:8px 0 0;border-top:1px solid var(--assets-line);padding-top:4px;font-size:14px;}
+.mwi-assets-panel .asset-history-comparison {border-top:1px solid var(--assets-line);margin-top:6px;font-size:14px;}
+.mwi-assets-panel .asset-history-table .asset-note-cell {white-space:pre-wrap;min-width:150px;max-width:260px;overflow-wrap:anywhere;text-align:left;}
+
+/* Item Icons, Tables & Holdings */
+.mwi-assets-panel .mwi-assets-item-icon {width:24px;height:24px;flex-shrink:0;}
+.mwi-assets-panel .mwi-assets-item-label {display:inline-flex;align-items:center;gap:7px;text-align:left;font-weight:500;}
+.mwi-assets-panel :is(.asset-table,.asset-holding-table) {font:inherit;width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums;min-width:440px;font-size:14px;}
+.mwi-assets-panel :is(.asset-table,.asset-holding-table) :is(th,td) {padding:11px 8px;text-align:left;border-bottom:1px solid #252e34;vertical-align:middle;}
+.mwi-assets-panel :is(.asset-table,.asset-holding-table) th {color:var(--assets-muted);font-weight:500;background:var(--assets-surface);position:sticky;top:0;font-size:13px;}
+.mwi-assets-panel :is(.asset-table,.asset-holding-table) th:not(:first-child), .mwi-assets-panel :is(.asset-table,.asset-holding-table) .asset-number {text-align:right;white-space:nowrap;}
+.mwi-assets-panel :is(.asset-table,.asset-holding-table) td:first-child {min-width:160px;max-width:320px;overflow-wrap:anywhere;}
+.mwi-assets-panel :is(.asset-table,.asset-holding-table) td small {display:block;color:var(--assets-muted);font-size:12.5px;margin-left:31px;margin-top:2px;}
+.mwi-assets-panel :is(.asset-table,.asset-holding-table) tbody tr:hover {background:#1e2826;}
+.mwi-assets-panel .asset-holding-table {min-width:460px;}
+.mwi-assets-panel .asset-holding-table .mwi-assets-item-icon {width:28px;height:28px;}
+.mwi-assets-panel .asset-holding-table .mwi-assets-item-label {gap:10px;}
+.mwi-assets-panel .asset-holding-table td small {margin-left:38px;}
+.mwi-assets-panel .asset-value {font-weight:650;}
+.mwi-assets-panel .asset-scroll {overflow:auto;max-width:100%;max-height:560px;}
+
+/* Details Workbench & Quick Filters */
+.mwi-assets-panel .asset-categories {display:flex;flex-wrap:wrap;gap:7px;margin:12px 0;}
+.mwi-assets-panel .asset-categories button {background:#12171a;font-size:14px;display:inline-flex;align-items:center;gap:6px;}
+.mwi-assets-panel .asset-cat-count {font-size:12px;color:var(--assets-muted);background:#0c0f11;padding:1px 6px;border-radius:4px;}
+.mwi-assets-panel .asset-quick-lenses {display:flex;flex-wrap:wrap;gap:7px;margin-bottom:12px;}
+.mwi-assets-panel .asset-quick-lenses button {font-size:13px;min-height:33px;padding:5px 11px;}
+.mwi-assets-panel .asset-controls {display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px;margin:10px 0 14px;}
+.mwi-assets-panel .asset-controls-inputs {display:flex;align-items:center;flex-wrap:wrap;gap:12px;}
+.mwi-assets-panel .asset-controls label {display:flex;gap:8px;align-items:center;color:var(--assets-muted);font-size:14px;}
+.mwi-assets-panel .asset-filter-summary {font-size:14px;color:#bce0cf;background:#131c19;border:1px solid #2d4239;border-radius:8px;padding:6px 12px;font-variant-numeric:tabular-nums;}
+.mwi-assets-panel .asset-pager {display:flex;gap:12px;align-items:center;margin:14px 0 0;flex-wrap:wrap;color:var(--assets-muted);font-size:14px;}
+.mwi-assets-panel .asset-houses>details {border-bottom:1px solid var(--assets-line);padding:8px 0;}
+.mwi-assets-panel .asset-houses summary {color:var(--assets-text);font-size:15px;font-weight:500;}
+
+/* Sunk Progression Dedicated Tab */
+.mwi-assets-panel .asset-progression-view {display:flex;flex-direction:column;gap:14px;}
+.mwi-assets-panel .asset-progression-grid {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px;align-items:start;}
+.mwi-assets-panel .asset-progression-list {display:flex;flex-direction:column;gap:7px;margin-top:12px;font-size:14px;font-variant-numeric:tabular-nums;}
+.mwi-assets-panel .asset-progression-row {display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 10px;border-radius:7px;background:#12171a;border:1px solid #242e33;}
+
+/* Notes, Management & Unified Docs Tab */
+.mwi-assets-panel .asset-notes-card {position:relative;}
+.mwi-assets-panel .asset-notes-card .asset-section-header {padding-right:124px;margin-bottom:6px;}
+.mwi-assets-panel .asset-date-notes>summary {position:absolute;top:16px;right:20px;max-width:140px;color:#a4e8c4;font-size:14px;font-weight:500;padding:4px 0;}
+.mwi-assets-panel .asset-note-editor {display:grid;gap:10px;max-width:640px;margin-top:8px;}
+.mwi-assets-panel .asset-note-editor label {display:flex;flex-direction:column;gap:6px;align-items:flex-start;font-size:14px;}
+.mwi-assets-panel .asset-note-editor textarea {width:100%;resize:vertical;min-height:80px;}
+.mwi-assets-panel .asset-note-list {max-height:240px;overflow:auto;}
+.mwi-assets-panel .asset-note-row {display:flex;flex-direction:column;align-items:flex-start;gap:4px;padding:11px 0;border-top:1px solid #252f35;}
+.mwi-assets-panel .asset-note-row button {flex-shrink:0;background:transparent;border:0;padding:0;min-height:26px;font-size:14px;font-weight:600;color:#9debc3;}
+.mwi-assets-panel .asset-note-row span {min-width:0;white-space:pre-wrap;overflow-wrap:anywhere;font-size:14px;color:var(--assets-text);}
+.mwi-assets-panel .asset-management {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;align-items:start;}
+.mwi-assets-panel .asset-management-wide {grid-column:1/-1;}
+.mwi-assets-panel .asset-backup>summary {font-size:16px;font-weight:600;color:var(--assets-text);padding:0 0 6px;}
+.mwi-assets-panel .asset-quota-bar {height:8px;width:100%;border-radius:999px;background:#0d1113;border:1px solid #283338;overflow:hidden;margin-top:8px;}
+.mwi-assets-panel .asset-quota-bar>span {display:block;height:100%;background:var(--assets-accent);border-radius:999px;}
+.mwi-assets-panel .asset-notes-backup {margin:0;}
+.mwi-assets-panel .asset-docs-view {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;align-items:start;}
+.mwi-assets-panel .asset-docs-wide {grid-column:1/-1;}
+.mwi-assets-panel .asset-docs-list {margin:10px 0 0;padding-left:18px;display:grid;gap:8px;color:var(--assets-muted);font-size:14px;line-height:1.65;}
+.mwi-assets-panel .asset-docs-list strong {color:var(--assets-text);}
+
+/* Responsive Container Breakpoints (1099 / 680) */
+@container assets-workspace (max-width:1099px) {
+ .mwi-assets-panel .asset-hero-split {grid-template-columns:minmax(0,1fr);}
+ .mwi-assets-panel .asset-overview-grid {grid-template-columns:minmax(0,1fr);}
+ .mwi-assets-panel .asset-progression-grid {grid-template-columns:minmax(0,1fr);}
+ .mwi-assets-panel .asset-docs-view {grid-template-columns:minmax(0,1fr);}
+ .mwi-assets-panel .asset-metric>strong {font-size:clamp(23px,3.6cqi,31px);}
+ .mwi-assets-panel .asset-history-chart {height:360px;}
+ .mwi-assets-panel .asset-history-stage-categories .asset-history-chart {height:390px;}
+}
+@container assets-workspace (max-width:680px) {
+ .mwi-assets-panel {font-size:14px;}
+ .mwi-assets-panel .asset-header {padding:10px 14px 6px;gap:8px;}
+ .mwi-assets-panel .asset-navigation {padding:2px 14px 10px;gap:4px;}
+ .mwi-assets-panel .asset-navigation button {flex:1 1 auto;padding:5px 8px;font-size:13px;text-align:center;}
+ .mwi-assets-panel .asset-body {padding:14px;}
+ .mwi-assets-panel .asset-wealth-top {grid-template-columns:minmax(0,1fr);}
+ .mwi-assets-panel .asset-distribution-list {grid-template-columns:minmax(0,1fr);}
+ .mwi-assets-panel .asset-lens-bar {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));}
+ .mwi-assets-panel .asset-history-stats {grid-template-columns:minmax(0,1fr);}
+ .mwi-assets-panel .asset-metric>strong {font-size:clamp(20px,4.8cqi,26px);letter-spacing:-.025em;}
+ .mwi-assets-panel :is(.asset-hero-wealth,.asset-hero-lens,.asset-history,.asset-ledger-card,.asset-holdings,.asset-notes-card,.asset-detail-view,.asset-progression-card,.asset-management-card,.asset-backup,.asset-docs-card) {padding:14px;}
+ .mwi-assets-panel .asset-history-chart {height:280px;}
+ .mwi-assets-panel .asset-history-stage-categories .asset-history-chart {height:310px;}
+ .mwi-assets-panel .asset-management {grid-template-columns:minmax(0,1fr);}
+ .mwi-assets-panel .asset-controls-inputs, .mwi-assets-panel .asset-controls label {width:100%;flex-wrap:wrap;}
+ .mwi-assets-panel .asset-controls input {flex:1;min-width:0;}
+ .mwi-assets-panel .asset-date-notes>summary {right:14px;top:14px;}
+}
+@media (prefers-reduced-motion:reduce) {.mwi-assets-panel button {transition:none;}}
 `;
-  app.styles = { installStyles() { if (root.document.getElementById("mwi-assets-styles")) return; const style = root.document.createElement("style"); style.id = "mwi-assets-styles"; style.textContent = css; root.document.head.append(style); } };
+  app.styles = {
+    categoryColors,
+    installStyles() {
+      if (root.document.getElementById("mwi-assets-styles")) return;
+      const style = root.document.createElement("style");
+      style.id = "mwi-assets-styles";
+      style.textContent = css;
+      root.document.head.append(style);
+    }
+  };
+})(globalThis);
+
+
+// ---- source/ui/analysis-ui.js ----
+(function initAssetAnalysisUI(root) {
+  "use strict";
+  const app = root.MWILayuAssetsPlugin, { analysis, history, core } = root.MWILayuAssets;
+  const presetsConfig = [
+    ["farming", "纯搬砖产出", ["cash", "inventory", "other", "market"]],
+    ["liquid", "可流通身家", ["cash", "inventory", "equipped", "other", "market"]],
+    ["nohouse", "不含房屋", analysis.categoryIds.filter(id => id !== "houses")],
+    ["all", "全选类别", [...analysis.categoryIds]]
+  ];
+  const sameSet = (a, b) => a.length === b.length && a.every((v, i) => v === b[i]);
+
+  function create(onChange) {
+    const d = root.document;
+    const el = (tag, text, cls) => { const node = d.createElement(tag); if (text != null) node.textContent = text; if (cls) node.className = cls; return node; };
+    const button = (text, action) => { const b = el("button", text); b.type = "button"; b.onclick = action; return b; };
+    const field = (text, input) => { const label = el("label", text); input.setAttribute("aria-label", text); label.append(input); return label; };
+
+    const lensBar = el("div", null, "asset-lens-bar");
+    lensBar.setAttribute("role", "group");
+    lensBar.setAttribute("aria-label", "收益观察透镜");
+    const presetButtons = new Map();
+    for (const [id, title, ids] of presetsConfig) {
+      const b = button(title, () => choose(ids));
+      b.dataset.lensPreset = id;
+      presetButtons.set(id, { button: b, ids: analysis.categories(ids) });
+      lensBar.append(b);
+    }
+
+    const filter = el("details", null, "asset-analysis-filter"), filterTitle = el("summary", "自定义统计类别 · 全部类别");
+    const choices = el("fieldset", null, "asset-analysis-choices"); choices.append(el("legend", "勾选参与变化与走势统计的类别"));
+    const filterStatus = el("p", null, "asset-history-muted"); filterStatus.setAttribute("role", "status");
+    filter.append(filterTitle, choices);
+    const selection = el("p", null, "asset-analysis-selection");
+
+    const notesPanel = el("section", null, "asset-notes-card"), notesHeader = el("div", null, "asset-section-header");
+    notesPanel.hidden = true; notesPanel.setAttribute("aria-label", "日期备注");
+    notesHeader.append(el("h3", "日期备注"));
+    const element = el("details", null, "asset-date-notes"), notesTitle = el("summary", "编辑备注");
+    const editor = el("form", null, "asset-note-editor"), day = el("input"), content = el("textarea");
+    day.type = "date"; day.required = true; content.maxLength = 500; content.rows = 3; content.placeholder = "记录强化、建房或换图挂机节点（最多 500 字）";
+    const save = el("button", "保存备注"), remove = button("删除该日备注", () => write("")), reload = button("重新载入备注", () => { loadDraft(); status.textContent = "已载入此日期最近读取的备注。"; });
+    save.type = "submit";
+    const status = el("p", null, "asset-history-muted"); status.setAttribute("role", "status");
+    const actions = el("div", null, "asset-history-toolbar"); actions.append(save, remove, reload);
+    const counter = el("span", "0 / 500", "asset-history-muted");
+    editor.append(field("备注日期（北京时间）", day), field("备注内容", content), counter, actions);
+    const list = el("div", null, "asset-note-list");
+    element.append(notesTitle, editor, status);
+    notesPanel.append(notesHeader, element, list);
+
+    const backup = el("section", null, "asset-management-card asset-notes-backup");
+    const exportButton = button("导出当前角色备注", exportData), file = el("input"), apply = button("合并导入备注", importData);
+    file.type = "file"; file.accept = ".json,application/json"; apply.hidden = true;
+    const backupStatus = el("p"); backupStatus.setAttribute("role", "status");
+    const backupControls = el("div", null, "asset-history-toolbar"); backupControls.append(exportButton, field("选择备注备份", file), apply);
+    backup.append(el("h3", "日期备注备份"), backupControls, backupStatus);
+
+    let opening = null;
+    let owner = null, key = "", generation = 0, readId = 0, stopped = false, db = null, ready = false, busy = false, dirty = false, revision = null, editingDay = "", incoming = null;
+    let selected = [...analysis.categoryIds], notes = [], spriteBase = "";
+    const inputs = new Map();
+    for (const id of analysis.categoryIds) {
+      const input = el("input"); input.type = "checkbox"; input.checked = true; input.dataset.analysisCategory = id;
+      const label = field(history.categories[id], input); inputs.set(id, { input, label }); choices.append(label);
+      input.onchange = () => choose(analysis.categoryIds.filter(cid => inputs.get(cid).input.checked));
+    }
+
+    function controls() {
+      const disabled = !owner || !ready || busy;
+      for (const node of [...choices.querySelectorAll("input"), ...lensBar.querySelectorAll("button"), day, content, save, reload, exportButton, file, apply]) node.disabled = disabled;
+      remove.disabled = disabled || !notes.some(n => n.date === day.value);
+      if (!busy) for (const [id, { input }] of inputs) input.checked = selected.includes(id);
+      for (const [, entry] of presetButtons) {
+        entry.button.setAttribute("aria-pressed", String(sameSet(selected, entry.ids)));
+      }
+      const all = selected.length === analysis.categoryIds.length;
+      filterTitle.textContent = `自定义统计类别 · ${all ? "全部类别" : `已选 ${selected.length} 类`}`;
+      selection.hidden = all;
+      selection.textContent = all ? "" : `当前统计：${selected.map(id => history.categories[id]).join("、")}`;
+      notesTitle.textContent = `编辑备注${notes.length ? ` · ${notes.length} 条` : ""}`;
+      counter.textContent = `${content.value.length} / 500${dirty ? " · 未保存" : ""}`;
+    }
+
+    function loadDraft() {
+      const note = notes.find(n => n.date === day.value);
+      editingDay = day.value; revision = note?.revision ?? null; content.value = note?.text ?? ""; dirty = false; controls();
+    }
+    function paintNotes() {
+      list.replaceChildren();
+      for (const note of [...notes].reverse()) {
+        const row = el("div", null, "asset-note-row"), edit = button(note.date, () => {
+          element.open = true;
+          if (dirty) { status.textContent = "请先保存当前草稿，或点击重新载入备注放弃草稿，再切换日期。"; return; }
+          day.value = note.date; loadDraft(); content.focus();
+        });
+        edit.setAttribute("aria-label", `编辑 ${note.date} 的备注`);
+        row.append(edit, el("span", note.text)); list.append(row);
+      }
+      if (!notes.length) list.append(el("p", "尚无备注。"));
+      controls();
+    }
+    async function read() {
+      if (!owner || stopped) return;
+      const scope = owner, current = generation, requestId = ++readId;
+      try {
+        if (!db) { opening ||= analysis.open().catch(error => { opening = null; throw error; }); db = await opening; }
+        if (stopped) { db.close(); return; }
+        const data = await analysis.read(db, scope);
+        if (current !== generation || requestId !== readId || stopped) return;
+        selected = data.categories; notes = data.notes; ready = true; retry.hidden = true;
+        if (filterStatus.textContent.startsWith("分析设置读取失败")) filterStatus.textContent = "";
+        if (!dirty) loadDraft();
+        paintNotes(); onChange(selected, notes);
+      } catch (error) {
+        if (current === generation && !stopped) { retry.hidden = false; filterStatus.textContent = `分析设置读取失败：${error.message}。可点击重试；资产记录仍可查看。`; controls(); }
+      }
+    }
+    const retry = button("重试读取", () => { filterStatus.textContent = ""; retry.hidden = true; read(); });
+    const filterFeedback = el("div"); filterFeedback.append(filterStatus, retry); retry.hidden = true;
+
+    async function choose(values) {
+      const current = generation, scope = owner;
+      try {
+        values = analysis.categories(values);
+        if (!ready || busy || !scope) return;
+        busy = true; controls();
+        const result = await analysis.saveCategories(db, scope, values);
+        if (current !== generation || stopped) return;
+        selected = result; filterStatus.textContent = ""; onChange(selected, notes); connection.announce();
+      } catch (error) { if (current === generation) filterStatus.textContent = `筛选未保存：${error.message}；原选择继续生效。`; }
+      finally { if (current === generation) { busy = false; controls(); } }
+    }
+    async function write(value) {
+      if (!ready || busy || !owner) return;
+      const current = generation, scope = owner;
+      try {
+        const target = analysis.date(day.value), clean = analysis.text(value);
+        if (target !== editingDay) throw new Error("日期已变更，请先重新载入备注");
+        if (value !== "" && !clean) throw new Error("请填写备注；删除已有备注请使用删除按钮");
+        busy = true; controls();
+        const result = await analysis.saveNote(db, scope, target, clean, revision);
+        if (current !== generation || stopped) return;
+        notes = notes.filter(n => n.date !== target); if (result) notes.push(result);
+        notes.sort((a, b) => a.date.localeCompare(b.date));
+        dirty = false; loadDraft(); paintNotes(); onChange(selected, notes);
+        status.textContent = result ? "备注已保存。" : "备注已删除。"; connection.announce();
+      } catch (error) { if (current === generation) { dirty = true; status.textContent = `未保存：${error.message}`; await read(); } }
+      finally { if (current === generation) { busy = false; controls(); } }
+    }
+    editor.onsubmit = event => { event.preventDefault(); if (!content.value.trim()) { status.textContent = "请填写备注；删除请使用删除按钮。"; return; } write(content.value); };
+    content.oninput = () => { dirty = true; controls(); };
+    day.onchange = () => {
+      if (dirty) { day.value = editingDay; status.textContent = "请先保存当前草稿，或点击重新载入备注放弃草稿，再切换日期。"; return; }
+      loadDraft(); status.textContent = "";
+    };
+    async function exportData() {
+      if (!ready || busy || !owner) return;
+      const current = generation, scope = owner;
+      try {
+        const data = await analysis.exportNotes(db, scope);
+        if (current !== generation || stopped) return;
+        const url = root.URL.createObjectURL(new Blob([JSON.stringify(data)], { type: "application/json" })), link = el("a");
+        link.href = url; link.download = `mwi-assets-notes-${scope.server}-${scope.characterId}-${history.dayKey(Date.now())}.json`; link.click(); root.setTimeout(() => root.URL.revokeObjectURL(url), 1000);
+        backupStatus.textContent = `已导出 ${data.notes.length} 条备注。`;
+      } catch (error) { if (current === generation) backupStatus.textContent = `导出失败：${error.message}`; }
+    }
+    file.onchange = async () => {
+      incoming = null; apply.hidden = true; const source = file.files[0], current = generation, scope = owner;
+      if (!source || !scope) return;
+      try {
+        if (source.size > 16 * 1024 * 1024) throw new Error("请选择不超过 16 MB 的备注备份");
+        const data = JSON.parse(await source.text());
+        if (current !== generation || stopped) return;
+        const rows = analysis.validateBackup(data, scope); incoming = data; apply.hidden = false;
+        backupStatus.textContent = `${scope.server} · 角色 ${scope.characterId} · ${rows.length} 条备注。合并仅补充空缺日期，保留同日已有备注。`;
+      } catch (error) { if (current === generation) backupStatus.textContent = `未导入：${error.message}`; }
+    };
+    async function importData() {
+      if (!incoming || !ready || busy || !owner) return;
+      const current = generation, scope = owner;
+      try {
+        busy = true; controls();
+        const result = await analysis.importNotes(db, scope, incoming);
+        if (current !== generation || stopped) return;
+        incoming = null; apply.hidden = true; file.value = "";
+        backupStatus.textContent = `新增 ${result.added} 条，保留已有 ${result.skipped} 条。`; await read(); connection.announce();
+      } catch (error) { if (current === generation) backupStatus.textContent = `导入失败，未写入备注：${error.message}`; }
+      finally { if (current === generation) { busy = false; controls(); } }
+    }
+    const connection = analysis.connect(read);
+    root.addEventListener("focus", read);
+    controls();
+    return { lensBar, filter, selection, feedback: filterFeedback, element, notesPanel, backup, update(value, base = "") {
+      notesPanel.hidden = !value;
+      const nextKey = value ? `${value.server}:${value.characterId}` : "";
+      if (base !== spriteBase) { spriteBase = base; const { label, input } = inputs.get("cash"); label.replaceChildren(app.itemUI.identity({ itemHrid: core.coin }, base, "金币"), input); }
+      if (nextKey === key) return;
+      key = nextKey; owner = value ? core.scope(value) : null; generation++; readId++; ready = busy = dirty = false;
+      selected = [...analysis.categoryIds]; notes = []; incoming = null; apply.hidden = true; file.value = "";
+      day.value = history.dayKey(Date.now()); status.textContent = backupStatus.textContent = filterStatus.textContent = "";
+      loadDraft(); paintNotes(); read();
+    }, destroy() { stopped = true; generation++; connection.close(); root.removeEventListener("focus", read); db?.close(); } };
+  }
+  app.assetAnalysisUI = Object.freeze({ create });
 })(globalThis);
 
 
 // ---- source/ui/history-ui.js ----
 (function initAssetHistoryUI(root) {
   "use strict";
-  const app = root.MWILayuAssetsPlugin, history = root.MWILayuAssets.history;
-  const colors = { total: "#45c9ed", cash: "#e5be64", inventory: "#45c9ed", equipped: "#ae9cf8", other: "#e699c0", market: "#58cda5", houses: "#f59e6f" };
+  const app = root.MWILayuAssetsPlugin, { core, history, analysis } = root.MWILayuAssets;
+  const colors = { total: "#6ed6a6", ...app.styles.categoryColors };
   const number = n => n == null ? "—" : n.toLocaleString("zh-CN", { maximumFractionDigits: 2 });
   const signed = n => n == null ? "—" : `${n > 0 ? "+" : ""}${number(n)}`;
   const compact = n => { const a = Math.abs(n); return a >= 1e9 ? `${number(n / 1e9)}B` : a >= 1e6 ? `${number(n / 1e6)}M` : a >= 1e3 ? `${number(n / 1e3)}K` : number(n); };
   const timestamp = at => new Date(at).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai" });
+  const hourlyRate = (amount, endAt, startAt) => {
+    if (amount == null || !Number.isFinite(amount) || typeof endAt !== "number" || typeof startAt !== "number" || endAt <= startAt) return null;
+    const rate = amount / ((endAt - startAt) / 3600000);
+    return Number.isFinite(rate) ? rate : null;
+  };
+  function pointFromValuation(snapshot, config, valuation, basis = "known") {
+    const v = valuation || core.evaluate(snapshot, config, "native");
+    const values = { total: basis === "known" || v.complete ? v.knownTotal : null };
+    for (const id of Object.keys(v.totals)) values[id] = basis === "known" || v.categoryComplete[id] ? v.totals[id] : null;
+    return { id: snapshot.id, at: snapshot.observedAt, day: history.dayKey(snapshot.observedAt), values,
+      basis, coverage: Object.keys(v.totals).join(","), knownTotal: v.knownTotal, unpriced: v.unpriced, stale: v.stale, valuation: v, snapshot, config };
+  }
+
   function create() {
     const d = root.document;
+    const buildHistory = history.createBuilder();
+    let chosen = [...analysis.categoryIds], notes = [], rawModel = null;
+    const categoryLabel = id => id === "total" && chosen.length !== analysis.categoryIds.length ? "所选类别已估值合计" : id === "total" ? "已估值资产合计" : history.categories[id];
+    const analysisView = app.assetAnalysisUI.create((values, records) => {
+      chosen = values; notes = records;
+      if (!rawModel) return;
+      model = analysis.select(rawModel, chosen);
+      baseline = [model.first, ...model.points].find(p => p?.id === baselineId) || model.baseline;
+      paintComparison(); paintChart();
+    });
     const el = (tag, text, cls) => { const n = d.createElement(tag); if (text != null) n.textContent = text; if (cls) n.className = cls; return n; };
     const button = (text, action) => { const b = el("button", text); b.type = "button"; b.onclick = action; return b; };
     const field = (text, input) => { const label = el("label", text); input.setAttribute("aria-label", text); label.append(input); return label; };
+
     const element = el("section", null, "asset-history"); element.setAttribute("aria-label", "资产历史与变化");
-    const style = el("style"); style.textContent = `
-.mwi-assets-panel .asset-history{margin-block:16px 24px;border-block:1px solid var(--assets-line);padding-block:14px}
-.mwi-assets-panel .asset-history h3{font-size:14px;margin:0 0 12px}
-.mwi-assets-panel .asset-history-toolbar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-block:10px}
-.mwi-assets-panel .asset-history-toolbar label{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
-.mwi-assets-panel .asset-history-toolbar select{max-width:100%}
-.mwi-assets-panel .asset-history-stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin-block:14px}
-.mwi-assets-panel .asset-history-stats span{display:block;color:var(--assets-muted);margin-bottom:6px}
-.mwi-assets-panel .asset-history-stats strong{font-size:14px;font-variant-numeric:tabular-nums}
-.mwi-assets-panel .asset-history-table{font:inherit;border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums;min-width:480px}
-.mwi-assets-panel .asset-history-table :is(td,th){padding:8px;text-align:right;border-bottom:1px solid var(--assets-line);white-space:nowrap}
-.mwi-assets-panel .asset-history-table :is(td,th):first-child{text-align:left}
-.mwi-assets-panel .asset-history-table th{background:var(--assets-header);color:var(--assets-muted);font-weight:500}
-.mwi-assets-panel .asset-history-table .asset-history-total{font-weight:700;background:var(--assets-header)}
-.mwi-assets-panel .asset-history-scroll{overflow:auto;max-width:100%;max-height:380px}
-.mwi-assets-panel .asset-history .asset-up{color:#58cda5}.mwi-assets-panel .asset-history .asset-down{color:#ff8582}
-.mwi-assets-panel .asset-history button[aria-pressed=true]{background:#164c66;border-color:#45c9ed;color:#d6f7ff}
-.mwi-assets-panel .asset-history-chart{width:100%;height:300px;display:block;outline-offset:2px;touch-action:pan-y}
-.mwi-assets-panel .asset-history-tooltip{min-height:36px;line-height:1.7;white-space:pre-line;font-variant-numeric:tabular-nums}
-.mwi-assets-panel .asset-history-muted{color:var(--assets-muted);font-size:11px;line-height:1.7}
-.mwi-assets-panel .asset-history-legend{display:flex;flex-wrap:wrap;gap:6px;margin-block:8px}
-.mwi-assets-panel .asset-history-legend button::before{content:"";display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:5px;background:var(--series-color)}
-.mwi-assets-panel .asset-history-diff{margin-top:14px}.mwi-assets-panel .asset-history-diff summary{cursor:pointer}
-@container assets-workspace (max-width:680px){.mwi-assets-panel .asset-history-stats{grid-template-columns:repeat(2,minmax(0,1fr))}.mwi-assets-panel .asset-history-chart{height:250px}}
-`;
-    const title = el("h3", "资产历史与分项变化"), note = el("p", null, "asset-history-muted"), stats = el("div", null, "asset-history-stats");
-    const baselineSelect = el("select"), compareControls = el("div", null, "asset-history-toolbar"); compareControls.append(field("对比记录", baselineSelect));
-    const comparison = el("div", null, "asset-history-scroll"); comparison.tabIndex = 0; comparison.setAttribute("aria-label", "分项资产变化，可横向滚动");
-    const modes = el("div", null, "asset-history-toolbar"), ranges = el("div", null, "asset-history-toolbar"), legend = el("div", null, "asset-history-legend");
-    modes.setAttribute("aria-label", "历史图类型"); ranges.setAttribute("aria-label", "历史日期范围");
+    const historyError = el("p", null, "asset-warning"); historyError.setAttribute("role", "status");
+    const title = el("h3", "资产走势"), note = el("p", null, "asset-history-muted"), stats = el("div", null, "asset-history-stats");
+
+    const modes = el("div", null, "asset-chart-modes"), ranges = el("div", null, "asset-history-toolbar asset-chart-ranges"), legend = el("div", null, "asset-history-legend");
+    modes.setAttribute("role", "group"); modes.setAttribute("aria-label", "历史图类型");
+    ranges.setAttribute("aria-label", "历史日期范围");
     const from = el("input"), to = el("input"); from.type = to.type = "date";
-    const dates = el("div", null, "asset-history-toolbar"); dates.append(field("起始日期", from), field("结束日期", to), button("重置缩放", () => { from.value = to.value = ""; paintChart(); }));
+    const dates = el("div", null, "asset-history-toolbar asset-history-dates"); dates.hidden = true;
+    dates.append(field("起始日期", from), field("结束日期", to), button("重置缩放", () => { from.value = to.value = ""; paintChart(); }));
+    const dateError = el("p", null, "asset-history-muted"); dateError.setAttribute("role", "status");
     const svg = d.createElementNS("http://www.w3.org/2000/svg", "svg"); svg.classList.add("asset-history-chart"); svg.setAttribute("viewBox", "0 0 960 300"); svg.setAttribute("role", "img"); svg.setAttribute("tabindex", "0");
-    const tooltip = el("div", null, "asset-history-tooltip"), help = el("p", "按北京时间每天保留最后一次观测用于绘图；缺失日期不连线。悬停查看数值，聚焦图表后可用左右方向键查看记录。", "asset-history-muted");
-    tooltip.setAttribute("aria-live", "polite");
-    const dataDetails = el("details"), dataRows = el("div", null, "asset-history-scroll"); dataDetails.append(el("summary", "查看图表数据"), dataRows);
-    const diff = el("details", null, "asset-history-diff"), diffCategory = el("select"), diffBody = el("div", null, "asset-history-scroll"), diffNote = el("p");
+    const tooltip = el("div", null, "asset-history-tooltip"), help = el("p", null, "asset-history-muted");
+    tooltip.hidden = true;
+    const caption = el("div", null, "asset-history-caption"); caption.setAttribute("aria-live", "polite");
+    const chartStage = el("div", null, "asset-history-stage"); chartStage.append(svg, tooltip);
+    const rangeSummary = el("div", null, "asset-history-range-summary"); rangeSummary.hidden = true;
+    const rangeResult = el("div"); rangeResult.setAttribute("role", "status");
+    const clearRange = button("清除区间对比", () => { clearSelection(); showPoint(selected, false); });
+    rangeSummary.append(rangeResult, clearRange);
+
+    const dataDetails = el("details", null, "asset-history-data"), dataRows = el("div", null, "asset-history-scroll"); dataDetails.append(el("summary", "查看图表数据"), dataRows);
+    const dataPager = el("div", null, "asset-pager"), dataPageLabel = el("span");
+    let dataPage = 0;
+    const previousData = button("上一页记录", () => { dataPage--; paintData(); }), nextData = button("下一页记录", () => { dataPage++; paintData(); });
+    dataPager.append(previousData, dataPageLabel, nextData); dataDetails.append(dataPager);
+    const more = el("details", null, "asset-history-more"); more.append(el("summary", "更多图表数据"), dataDetails);
+
+    const chartHeader = el("div", null, "asset-chart-header");
+    const chartTop = el("div", null, "asset-chart-top");
+    chartTop.append(title, modes);
+    chartHeader.append(chartTop, ranges);
+    element.append(historyError, chartHeader, dates, dateError, legend, chartStage, rangeSummary, caption, more);
+
+    const ledger = el("section", null, "asset-ledger-card");
+    ledger.setAttribute("aria-label", "变动账本");
+    const ledgerHeader = el("div", null, "asset-section-header");
+    ledgerHeader.append(el("h3", "变动账本"));
+    const averageNote = el("div", null, "asset-ledger-baseline-note");
+    const comparison = el("div", null, "asset-history-scroll"); comparison.tabIndex = 0; comparison.setAttribute("aria-label", "分项资产变化，可横向滚动");
+
+    const baselineSelect = el("select"), compareControls = el("div", null, "asset-history-toolbar"); compareControls.append(field("对比记录", baselineSelect));
+    const compareDetails = el("details", null, "asset-history-comparison"); compareDetails.append(el("summary", "切换对比基准时刻"), compareControls);
+
+    const diff = el("details", null, "asset-history-diff"), diffCategory = el("select"), diffBody = el("div", null, "asset-history-scroll"), diffNote = el("p", null, "asset-history-muted");
     diff.append(el("summary", "查看分项中的物品变化"), field("变化分项", diffCategory), diffNote, diffBody);
     for (const [id, text] of Object.entries(history.categories).filter(([id]) => id !== "total")) { const option = el("option", text); option.value = id; diffCategory.append(option); }
     diffCategory.value = "inventory";
-    element.append(style, title, note, stats, compareControls, comparison, modes, ranges, dates, legend, svg, tooltip, help, dataDetails, diff);
-    let state = {}, model = null, baseline = null, baselineId = "", mode = "total", days = "all", visible = [], selected = 0, lastScope = "", graphSeries = [], signature = "";
+
+    const ledgerTop = el("div");
+    ledgerTop.append(ledgerHeader, averageNote, comparison, compareDetails, diff);
+    ledger.append(ledgerTop);
+
+    const details = el("div", null, "asset-history-metadata"); details.append(note, help);
+    const analysisControls = el("div", null, "asset-analysis-strip");
+    analysisControls.append(analysisView.lensBar, analysisView.feedback, analysisView.selection, analysisView.filter);
+
+    let state = {}, model = null, baseline = null, baselineId = "", mode = "total", days = "all", visible = [], selected = 0, hoveredIndex = -1;
+    let lastScope = "", lastDayKey = "", seriesSignature = "", liveSignature = "", graphSeries = [];
     const enabled = new Set(Object.keys(colors).filter(id => id !== "total")), modeButtons = {}, rangeButtons = {};
-    for (const [id, text] of [["total", "总资产"], ["daily", "每日资产变化"], ["categories", "分项资产"]]) { const b = button(text, () => { mode = id; paintChart(); }); modeButtons[id] = b; modes.append(b); }
-    for (const value of [7, 15, 30, "all"]) { const b = button(value === "all" ? "全部" : `${value}天`, () => { days = value; from.value = to.value = ""; paintChart(); }); rangeButtons[value] = b; ranges.append(b); }
+    let cursor = null, locatePoint = () => {}, detailRevision = 0, stopped = false, optionsSignature = "", svgBounds = null;
+    const detailCache = new Map(), detailPending = new Map();
+    let rangeAnchor = null, rangeEnd = null, dragPointer = null, paintSelection = () => {};
+
+    function clearSelection() {
+      rangeAnchor = rangeEnd = null;
+      if (dragPointer != null && svg.hasPointerCapture(dragPointer)) svg.releasePointerCapture(dragPointer);
+      dragPointer = null; rangeSummary.hidden = true; paintSelection();
+    }
+    function showSelection() {
+      hidePoint();
+      const start = visible[Math.min(rangeAnchor, rangeEnd)], end = visible[Math.max(rangeAnchor, rangeEnd)];
+      if (!start || !end) return;
+      const elapsed = end.at - start.at, seconds = Math.floor(elapsed / 1000);
+      const duration = `${Math.floor(seconds / 86400)}天 ${Math.floor(seconds % 86400 / 3600)}小时 ${Math.floor(seconds % 3600 / 60)}分 ${seconds % 60}秒`;
+      rangeResult.replaceChildren(el("div", `${timestamp(start.at)} → ${timestamp(end.at)}（北京时间）`, "asset-history-range-time"));
+      const metrics = el("div", null, "asset-history-range-metrics");
+      const metric = (label, value, amount) => { const cell = el("div"); cell.append(el("span", label), el("strong", value, signClass(amount))); metrics.append(cell); };
+      const delta = history.pointChange(end, start);
+      metric("时间跨度", duration);
+      metric("资产变化量", signed(delta.amount), delta.amount);
+      metric("变化百分比", delta.percent == null ? "—" : `${signed(delta.percent)}%`, delta.percent);
+      const hourly = hourlyRate(delta.amount, end.at, start.at);
+      metric("平均每小时变化", hourly != null ? `${signed(hourly)} / 小时` : "—", hourly);
+      rangeResult.append(metrics);
+      const warnings = [elapsed <= 0 ? "请选择两个不同时刻的记录；零时长不计算每小时变化。" : "", start.coverage !== end.coverage ? "两端统计口径不同，无法计算资产变化；可选择两端共有类别后重新对比。" : "", delta.percent == null && start.values.total === 0 ? "起点资产为零，不计算变化百分比。" : "", start.unpriced || end.unpriced ? `两端未估值 ${start.unpriced} / ${end.unpriced} 项，仅比较已估值资产。` : ""];
+      if (warnings.some(Boolean)) rangeResult.append(el("p", warnings.filter(Boolean).join(" "), "asset-history-muted"));
+      rangeSummary.hidden = false; paintSelection();
+    }
+
+    for (const [id, text] of [["total", "已估值资产"], ["daily", "每日已估值变化"], ["categories", "分项资产"]]) {
+      const b = button(text, () => { mode = id; paintChart(); }); modeButtons[id] = b; modes.append(b);
+    }
+    for (const value of [1, 3, 7, 15, 30, 90, 180, 365, "all"]) {
+      const b = button(value === "all" ? "全部" : `${value}天`, () => { days = value; from.value = to.value = ""; dates.hidden = true; paintChart(); });
+      rangeButtons[value] = b; ranges.append(b);
+    }
+    const custom = button("自定义", () => { dates.hidden = !dates.hidden; custom.setAttribute("aria-expanded", String(!dates.hidden)); if (!dates.hidden) from.focus(); });
+    custom.setAttribute("aria-expanded", "false"); ranges.append(custom);
     const signClass = n => n > 0 ? "asset-up" : n < 0 ? "asset-down" : "";
+
     function table(headers) {
       const t = el("table", null, "asset-history-table"), h = el("thead"), r = el("tr"), body = el("tbody");
       for (const text of headers) { const th = el("th", text); th.scope = "col"; r.append(th); } h.append(r); t.append(h, body); return { t, body };
     }
     function paintComparison() {
-      const rows = history.comparison(model.current, baseline), total = rows[0];
+      const rows = history.comparison(model.current, baseline).filter(row => row.id === "total" || chosen.includes(row.id)), total = rows[0];
+      const yesterday = model.daily.filter(p => model.current && history.dayNumber(p.at) === history.dayNumber(model.current.at) - 1).at(-1);
+      const todayChange = yesterday ? history.pointChange(model.current, yesterday) : { amount: model.today, percent: null };
+      const baselineHourly = baseline ? hourlyRate(total.amount, model.current?.at, baseline.at) : null;
+      const todayHourly = yesterday ? hourlyRate(todayChange.amount, model.current?.at, yesterday.at) : null;
+
       stats.replaceChildren();
-      for (const [label, value, percent] of [["较对比记录变化", total.amount], ["较对比记录比例", total.percent, true], ["当日资产变化", model.today], [`近 7 天日均变化 · ${model.averageDays} 天有效`, model.average]]) {
-        const cell = el("div"); cell.append(el("span", label), el("strong", `${signed(value)}${percent && value != null ? "%" : ""}`, signClass(value))); stats.append(cell);
+      const cardDefs = [
+        ["较对比记录", total.amount, total.percent, baselineHourly, baseline ? `对比 ${timestamp(baseline.at)}` : "尚无较早记录", baseline ? `对比 ${timestamp(baseline.at)}；资产变化不等同于交易利润` : "尚无较早记录可供比较"],
+        ["当日变化", todayChange.amount, todayChange.percent, todayHourly, "较上一日末条记录", "与上一日最后一条记录比较；缺少连续记录时不计算"]
+      ];
+      const selectedScope = chosen.length === analysis.categoryIds.length ? "全部类别" : `所选类别 · ${chosen.map(id => history.categories[id]).join("、")}`;
+      for (const [label, value, pct, rate, sub, tip] of cardDefs) {
+        const cell = el("div", null, "asset-metric");
+        const top = el("div");
+        top.append(el("span", label, "asset-metric-label"), el("strong", signed(value), signClass(value)));
+        const badges = el("div", null, "asset-stat-badges");
+        if (pct != null) badges.append(el("small", `${signed(pct)}%`, signClass(pct)));
+        if (rate != null) badges.append(el("span", `${signed(rate)} / 小时`, `asset-hourly-pill ${signClass(rate)}`.trim()));
+        if (badges.children.length) top.append(badges);
+        cell.title = tip;
+        cell.append(top, el("p", `${selectedScope} · ${sub}`, "asset-metric-scope"));
+        stats.append(cell);
       }
-      const { t, body } = table(["项目", "当前", "变化", "比例"]);
+
+      const { t, body } = table(["项目", "当前已估值", "已估值变化", "比例"]);
       for (const row of rows) {
         const tr = el("tr", null, row.id === "total" ? "asset-history-total" : ""), name = el("td");
-        const identity = row.id === "cash" ? app.itemUI.identity({ itemHrid: "/items/coin" }, state.spriteBase, history.categories[row.id]) : el("span", history.categories[row.id]);
-        if (row.id !== "total") { const b = button(null, () => { diffCategory.value = row.id; diff.open = true; paintDiff(); diff.scrollIntoView({ block: "nearest" }); }); b.append(identity); name.append(b); } else name.append(identity);
+        const identity = row.id === "cash" ? app.itemUI.identity({ itemHrid: "/items/coin" }, state.spriteBase, categoryLabel(row.id)) : el("span", categoryLabel(row.id));
+        if (row.id !== "total") {
+          const b = button(null, () => { diffCategory.value = row.id; diff.open = true; paintDiff(); diff.scrollIntoView({ block: "nearest" }); });
+          b.append(identity); name.append(b);
+        } else name.append(identity);
         tr.dataset.historyCategory = row.id;
-        tr.append(name, el("td", number(row.current)), el("td", signed(row.amount), signClass(row.amount)), el("td", row.percent == null ? "—" : `${signed(row.percent)}%`, signClass(row.percent))); body.append(tr);
+        tr.append(name, el("td", number(row.current)), el("td", signed(row.amount), signClass(row.amount)), el("td", row.percent == null ? "—" : `${signed(row.percent)}%`, signClass(row.percent)));
+        body.append(tr);
       }
-      comparison.replaceChildren(t); paintDiff();
+      averageNote.textContent = `${baseline ? `对比：${timestamp(baseline.at)}` : "尚无较早对比记录"} · 近 7 天日均 ${signed(model.average)}（${model.averageDays} 天）`;
+      comparison.replaceChildren(t);
+      for (const option of diffCategory.options) option.disabled = !chosen.includes(option.value);
+      if (!chosen.includes(diffCategory.value)) diffCategory.value = chosen[0];
+      paintDiff();
     }
-    function paintDiff() {
-      if (!model) return;
-      const rows = history.itemChanges(model.current, baseline, diffCategory.value);
-      diffNote.textContent = rows == null ? "缺少完整的对比记录，暂不能计算该分项变化。" : `数量与价值均按各自记录计算；包含数量和价格共同造成的变化。${rows.length > 200 ? `共 ${rows.length} 项，显示变化最大的 200 项。` : ""}`;
+
+    async function paintDiff() {
+      const revision = ++detailRevision;
+      if (!model || !diff.open) return;
+      let before = baseline;
+      if (before && !before.valuation.lines) {
+        const id = before.id, scope = lastScope;
+        diffNote.textContent = "正在读取所选记录的物品明细…"; diffBody.replaceChildren(); diff.setAttribute("aria-busy", "true");
+        try {
+          if (!detailCache.has(id)) {
+            if (!detailPending.has(id)) detailPending.set(id, state.loadEntry(id));
+            const pending = detailPending.get(id);
+            let entry;
+            try { entry = await pending; } finally { if (detailPending.get(id) === pending) detailPending.delete(id); }
+            if (stopped || scope !== lastScope) return;
+            detailCache.set(id, history.summarize(entry.snapshot, entry.config, "native", "known"));
+            if (detailCache.size > 4) detailCache.delete(detailCache.keys().next().value);
+          }
+          if (stopped || revision !== detailRevision || scope !== lastScope || baseline?.id !== id) return;
+          before = detailCache.get(id);
+        } catch (error) {
+          if (!stopped && revision === detailRevision) { diffNote.textContent = `物品明细读取失败：${error.message}。请重新展开重试。`; diffBody.replaceChildren(); }
+          return;
+        } finally { if (!stopped && revision === detailRevision) diff.removeAttribute("aria-busy"); }
+      }
+      const rows = history.itemChanges(model.current, before, diffCategory.value);
+      diffNote.textContent = rows == null ? "缺少完整的对比记录，暂不能计算该分项变化。" : `数量与价值按各自记录对比（缺价显示 —）。${rows.length > 200 ? `共 ${rows.length} 项，显示变化最大的 200 项。` : ""}`;
       const { t, body } = table(["物品", "原数量 → 当前", "原价值", "当前价值", "变化"]);
       for (const row of (rows || []).slice(0, 200)) {
         const tr = el("tr"), name = el("td"); name.append(app.itemUI.identity(row, state.spriteBase, `${state.names?.[row.itemHrid] || row.name}${row.enhancementLevel ? ` +${row.enhancementLevel}` : ""}`));
@@ -1506,90 +2898,337 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
       }
       diffBody.replaceChildren(rows?.length ? t : el("p", rows ? "该分项没有变化。" : "—"));
     }
+
+    function paintOptions() {
+      if (!model || !compareDetails.open) return;
+      const options = [...new Map([model.first, ...model.points].filter(p => p && p.at < model.current.at).map(p => [p.id, p])).values()];
+      const next = `${options.length}:${options[0]?.id || ""}:${options.at(-1)?.id || ""}`;
+      if (next !== optionsSignature) {
+        optionsSignature = next; baselineSelect.replaceChildren();
+        if (!options.length) { const o = el("option", "尚无较早的同口径记录"); o.value = ""; baselineSelect.append(o); }
+        const fragment = d.createDocumentFragment();
+        for (const p of options) { const o = el("option", timestamp(p.at)); o.value = p.id; fragment.append(o); }
+        baselineSelect.append(fragment);
+      }
+      baselineSelect.value = baseline?.id || ""; baselineSelect.disabled = !options.length;
+    }
+
+    function paintData() {
+      if (!dataDetails.open) { dataRows.replaceChildren(); dataPager.hidden = true; return; }
+      dataPage = Math.max(0, Math.min(dataPage, Math.max(0, Math.ceil(visible.length / 100) - 1)));
+      const { t, body } = table(["记录时间（北京时间）", ...graphSeries.map(id => mode === "daily" ? "每日已估值变化" : categoryLabel(id)), "未估值项数", "日期备注"]);
+      const notesByDate = new Map(notes.map(n => [n.date, n.text]));
+      for (const p of visible.slice(dataPage * 100, (dataPage + 1) * 100)) { const tr = el("tr"); tr.append(el("td", timestamp(p.at)), ...graphSeries.map(id => el("td", number(pointValue(p, id)))), el("td", number(p.unpriced)), el("td", notesByDate.get(p.day) || "", "asset-note-cell")); body.append(tr); }
+      dataRows.replaceChildren(t); dataPager.hidden = visible.length <= 100;
+      dataPageLabel.textContent = `${dataPage + 1} / ${Math.max(1, Math.ceil(visible.length / 100))} 页 · ${visible.length} 条`;
+      previousData.disabled = dataPage === 0; nextData.disabled = (dataPage + 1) * 100 >= visible.length;
+    }
+
     function pointValue(point, id) { return mode === "daily" ? point.delta : point.values[id]; }
-    function showPoint(index) {
+    function hidePoint() { hoveredIndex = -1; tooltip.hidden = true; if (cursor) cursor.setAttribute("visibility", "hidden"); }
+    function showPoint(index, active = true) {
       selected = Math.max(0, Math.min(visible.length - 1, index));
       const point = visible[selected];
-      tooltip.textContent = point ? `${timestamp(point.at)} · ${graphSeries.map(id => `${mode === "daily" ? "每日资产变化" : history.categories[id]} ${number(pointValue(point, id))}`).join(" · ")}` : "所选日期范围没有记录。";
+      caption.textContent = point ? `${timestamp(point.at)} · ${graphSeries.map(id => `${mode === "daily" ? "每日已估值变化" : categoryLabel(id)} ${number(pointValue(point, id))}`).join(" · ")} · 未估值 ${point.unpriced} 项` : "所选日期范围没有记录。";
+      if (!point || !active) { hidePoint(); return; }
+      hoveredIndex = selected;
+      tooltip.replaceChildren();
+      tooltip.append(el("div", `${timestamp(point.at)}（北京时间）`, "asset-history-tooltip-time"));
+      const row = (label, value, cls = "") => { const cell = el("div", null, "asset-history-tooltip-row"); cell.append(el("span", label), el("strong", value, cls)); tooltip.append(cell); };
+      for (const id of graphSeries) row(mode === "daily" ? "每日已估值变化" : categoryLabel(id), number(pointValue(point, id)));
+      const previous = visible[selected - 1], first = visible[0];
+      for (const [label, reference] of [["合计较上条", previous], ["合计较区间首条", first]]) {
+        const delta = history.pointChange(point, reference);
+        row(label, `${signed(delta.amount)}${delta.percent == null ? "" : ` (${signed(delta.percent)}%)`}`, signClass(delta.amount));
+      }
+      row("未估值", `${point.unpriced} 项`);
+      const annotation = notes.find(n => n.date === point.day);
+      if (annotation) row("日期备注", annotation.text.length > 60 ? `${annotation.text.slice(0, 60)}…（全文见日期备注）` : annotation.text);
+      tooltip.hidden = false; locatePoint(point);
     }
+
     function paintChart() {
       if (!model) return;
+      clearSelection();
+      svgBounds = null; hoveredIndex = -1;
       for (const [id, b] of Object.entries(modeButtons)) b.setAttribute("aria-pressed", String(id === mode));
-      for (const [id, b] of Object.entries(rangeButtons)) b.setAttribute("aria-pressed", String(id === String(days)));
+      const hasDates = Boolean(from.value || to.value), invalidDates = Boolean(from.value && to.value && from.value > to.value);
+      for (const [id, b] of Object.entries(rangeButtons)) b.setAttribute("aria-pressed", String(!hasDates && id === String(days)));
+      custom.setAttribute("aria-pressed", String(hasDates)); custom.setAttribute("aria-expanded", String(!dates.hidden));
+      from.setAttribute("aria-invalid", String(invalidDates)); to.setAttribute("aria-invalid", String(invalidDates));
+      dateError.textContent = invalidDates ? "起始日期不能晚于结束日期，请调整日期范围。" : "";
+      chartStage.classList.toggle("asset-history-stage-categories", mode === "categories");
       legend.replaceChildren();
-      if (mode === "categories") for (const [id, title] of Object.entries(history.categories).filter(([id]) => id !== "total")) {
-        const b = button(title, () => { enabled.has(id) ? enabled.delete(id) : enabled.add(id); paintChart(); });
-        if (id === "cash") b.replaceChildren(app.itemUI.identity({ itemHrid: "/items/coin" }, state.spriteBase, title));
+      if (mode === "categories") for (const [id, text] of Object.entries(history.categories).filter(([id]) => chosen.includes(id))) {
+        const b = button(text, () => { enabled.has(id) ? enabled.delete(id) : enabled.add(id); paintChart(); });
+        if (id === "cash") b.replaceChildren(app.itemUI.identity({ itemHrid: "/items/coin" }, state.spriteBase, text));
         b.style.setProperty("--series-color", colors[id]); b.setAttribute("aria-pressed", String(enabled.has(id))); legend.append(b);
       }
-      graphSeries = mode === "categories" ? [...enabled] : ["total"];
-      visible = history.range(mode === "daily" ? model.daily : model.points, days, model.current?.at).filter(p => (!from.value || p.day >= from.value) && (!to.value || p.day <= to.value));
+      const filtered = chosen.length !== analysis.categoryIds.length;
+      title.textContent = filtered ? "所选类别走势" : "资产走势";
+      graphSeries = mode === "categories" ? [...enabled].filter(id => chosen.includes(id)) : ["total"];
+      visible = invalidDates ? [] : history.range(mode === "daily" ? model.daily : model.points, hasDates ? "all" : days, model.current?.at).filter(p => (!from.value || p.day >= from.value) && (!to.value || p.day <= to.value));
       const ns = "http://www.w3.org/2000/svg";
       const shape = (tag, attrs, text) => { const n = d.createElementNS(ns, tag); for (const [key, value] of Object.entries(attrs)) n.setAttribute(key, value); if (text != null) n.textContent = text; svg.append(n); return n; };
-      const width = Math.max(350, svg.clientWidth), left = 65, right = width - 18, center = (left + right) / 2;
-      svg.setAttribute("viewBox", `0 0 ${width} 300`);
-      svg.replaceChildren(); svg.setAttribute("aria-label", `${modeButtons[mode].textContent}，${visible.length} 条每日记录；使用左右方向键查看`);
+      const width = Math.max(350, svg.clientWidth), height = Math.max(220, svg.clientHeight);
+      const left = 76, right = width - 14, center = (left + right) / 2, bottom = height - 56;
+      svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
+      svg.replaceChildren(); svg.setAttribute("aria-label", `${filtered ? "所选类别 · " : ""}${modeButtons[mode].textContent}，${visible.length} 条${mode === "daily" ? "每日" : "采样"}记录；使用左右方向键查看`);
       const allValues = visible.flatMap(p => graphSeries.map(id => pointValue(p, id))).filter(n => n != null);
       const lo = allValues.length ? Math.min(...allValues, ...(mode === "daily" ? [0] : [])) : 0, hi = allValues.length ? Math.max(...allValues, ...(mode === "daily" ? [0] : [])) : 1;
-      const pad = Math.max((hi - lo) * 0.1, Math.abs(hi) * 0.01, 1), min = lo - pad, max = hi + pad;
-      const firstDay = visible.length ? history.dayNumber(visible[0].at) : 0, lastDay = visible.length ? history.dayNumber(visible.at(-1).at) : 0;
-      const x = p => lastDay === firstDay ? center : left + (history.dayNumber(p.at) - firstDay) / (lastDay - firstDay) * (right - left);
-      const y = v => 260 - (v - min) / (max - min) * 235;
-      for (let i = 0; i <= 4; i++) {
-        const v = min + (max - min) * i / 4, yy = y(v);
-        shape("line", { x1: left, x2: right, y1: yy, y2: yy, stroke: "var(--assets-line)" });
-        shape("text", { x: left - 8, y: yy + 4, "text-anchor": "end", fill: "var(--assets-muted)", "font-size": 12 }, compact(v));
+      const pad = Math.max((hi - lo) * 0.08, Math.abs(hi) * 0.01, 1), min = lo - pad, max = hi + pad;
+      const firstAt = visible[0]?.at || 0, lastAt = visible.at(-1)?.at || 0;
+      const x = p => lastAt === firstAt ? center : left + (p.at - firstAt) / (lastAt - firstAt) * (right - left);
+      const y = v => bottom - (v - min) / (max - min) * (bottom - 26);
+      for (let i = 0; i <= 5; i++) {
+        const v = min + (max - min) * i / 5, yy = y(v);
+        shape("line", { x1: left, x2: right, y1: yy, y2: yy, stroke: "var(--assets-line)", "stroke-dasharray": "3 5", "pointer-events": "none" });
+        shape("text", { x: left - 10, y: yy + 4.5, "text-anchor": "end", fill: "var(--assets-muted)", "font-size": 13.5, "pointer-events": "none" }, compact(v));
       }
-      const tickCount = Math.min(width < 600 ? 4 : 6, visible.length);
-      const ticks = [...new Set(Array.from({ length: tickCount }, (_, i) => Math.round(i * (visible.length - 1) / Math.max(1, tickCount - 1))))];
-      for (const i of ticks) shape("text", { x: x(visible[i]), y: 285, "text-anchor": "middle", fill: "var(--assets-muted)", "font-size": 12 }, visible[i].day.slice(5));
+      const maxTicks = width >= 1100 ? 8 : width >= 680 ? 6 : 4;
+      const tickCount = visible.length ? Math.min(maxTicks, Math.floor((right - left) / 88) + 1) : 0;
+      for (let i = 0; i < tickCount; i++) {
+        const ratio = tickCount === 1 ? 0.5 : i / (tickCount - 1), at = firstAt + ratio * (lastAt - firstAt), xx = firstAt === lastAt ? center : left + ratio * (right - left);
+        const attrs = { x: xx, "text-anchor": i === 0 ? "start" : i === tickCount - 1 ? "end" : "middle", fill: "var(--assets-muted)", "font-size": 12.5, "data-time-tick": "true", "pointer-events": "none" };
+        if (firstAt === lastAt && i > 0) break;
+        const longRange = lastAt - firstAt >= 60 * history.dayMs;
+        shape("text", { ...attrs, y: height - 26 }, history.dayKey(at).slice(longRange ? 2 : 5));
+        if (mode !== "daily" && !longRange) shape("text", { ...attrs, y: height - 8 }, new Date(at).toLocaleTimeString("zh-CN", { timeZone: "Asia/Shanghai", hour: "2-digit", minute: "2-digit", hour12: false }));
+      }
+      const decimatePath = visible.length > 1200;
+      const minDotStep = visible.length > 500 ? 4 : 0;
       for (const id of graphSeries) {
-        let path = "", previous = null;
+        let lastDot = -Infinity;
+        const pathParts = [], areaParts = [];
+        let previous = null, firstX = 0, lastX = 0, bucketCol = null, bFirstY = 0, bLastY = 0, bMinY = 0, bMaxY = 0, bMinFirst = true;
+        const flushBucket = () => {
+          if (bucketCol == null) return;
+          const cmd = `${bucketCol},${bFirstY.toFixed(1)}`;
+          pathParts.push(`L${cmd}`); areaParts.push(`L${cmd}`);
+          if (bMaxY - bMinY >= 0.8) {
+            const y1 = (bMinFirst ? bMinY : bMaxY).toFixed(1), y2 = (bMinFirst ? bMaxY : bMinY).toFixed(1);
+            pathParts.push(`L${bucketCol},${y1} L${bucketCol},${y2}`);
+            areaParts.push(`L${bucketCol},${y1} L${bucketCol},${y2}`);
+          }
+          if (Math.abs(bLastY - bFirstY) >= 0.4) {
+            pathParts.push(`L${bucketCol},${bLastY.toFixed(1)}`);
+            areaParts.push(`L${bucketCol},${bLastY.toFixed(1)}`);
+          }
+          bucketCol = null;
+        };
+        const closeArea = () => { flushBucket(); if (previous) areaParts.push(`L${lastX},${bottom} L${firstX},${bottom} Z`); };
         for (const p of visible) {
           const value = pointValue(p, id);
-          if (value == null) { previous = null; continue; }
-          const connected = previous && history.dayNumber(p.at) - history.dayNumber(previous.at) === 1;
-          path += `${connected ? "L" : "M"}${x(p)},${y(value)} `;
-          shape("circle", { cx: x(p), cy: y(value), r: 3, fill: colors[id] }); previous = p;
+          if (value == null) { closeArea(); previous = null; continue; }
+          const connected = previous && (id !== "total" || p.coverage === previous.coverage) && history.dayNumber(p.at) - history.dayNumber(previous.at) <= 1;
+          const xx = x(p), yy = y(value);
+          if (!connected) {
+            closeArea(); firstX = xx; lastX = xx;
+            pathParts.push(`M${xx},${yy}`); areaParts.push(`M${xx},${yy}`);
+          } else if (decimatePath) {
+            const col = Math.round(xx);
+            if (col === bucketCol) {
+              bLastY = yy;
+              if (yy < bMinY) { bMinY = yy; bMinFirst = true; }
+              if (yy > bMaxY) { bMaxY = yy; bMinFirst = false; }
+            } else {
+              flushBucket();
+              bucketCol = col; bFirstY = bLastY = bMinY = bMaxY = yy; bMinFirst = true;
+            }
+            lastX = xx;
+          } else {
+            lastX = xx; pathParts.push(`L${xx},${yy}`); areaParts.push(`L${xx},${yy}`);
+          }
+          if (!minDotStep || xx - lastDot >= minDotStep || p === visible.at(-1)) {
+            shape("circle", { cx: xx, cy: yy, r: (right - left) / visible.length < 8 ? 1.5 : 2.8, fill: colors[id], "data-sample": "true" });
+            lastDot = xx;
+          }
+          previous = p;
         }
-        shape("path", { d: path, fill: "none", stroke: colors[id], "stroke-width": 2, "vector-effect": "non-scaling-stroke" });
+        closeArea();
+        const path = pathParts.join(" "), area = areaParts.join(" ");
+        if (id === "total" && mode === "total" && area) {
+          const fill = shape("path", { d: area, fill: colors[id], "fill-opacity": 0.11, "pointer-events": "none" });
+          svg.insertBefore(fill, svg.querySelector("circle[data-sample]"));
+        }
+        if (path) shape("path", { d: path, fill: "none", stroke: colors[id], "stroke-width": 2.2, "vector-effect": "non-scaling-stroke", "pointer-events": "none" });
       }
-      if (!allValues.length) shape("text", { x: center, y: 145, "text-anchor": "middle", fill: "var(--assets-muted)", "font-size": 14 }, visible.length ? "暂无完整估值可绘制" : "此范围内暂无历史记录");
-      else if (visible.length === 1) shape("text", { x: center, y: 18, "text-anchor": "middle", fill: "var(--assets-muted)", "font-size": 12 }, "已开始记录，跨日后可查看变化趋势");
-      const { t, body } = table(["记录时间（北京时间）", ...graphSeries.map(id => mode === "daily" ? "每日资产变化" : history.categories[id])]);
-      for (const p of visible) { const tr = el("tr"); tr.append(el("td", timestamp(p.at)), ...graphSeries.map(id => el("td", number(pointValue(p, id))))); body.append(tr); }
-      dataRows.replaceChildren(t); showPoint(visible.length - 1);
+      if (!allValues.length) shape("text", { x: center, y: height / 2, "text-anchor": "middle", fill: "var(--assets-muted)", "font-size": 14 }, visible.length ? mode === "daily" ? "尚无连续两天记录，跨日后可查看每日变化" : "暂无已估值数据可绘制" : "此范围内暂无历史记录");
+      else if (visible.length === 1) shape("text", { x: center, y: 19, "text-anchor": "middle", fill: "var(--assets-muted)", "font-size": 13 }, "已保存首个采样点，后续采样后显示走势");
+      for (const annotation of notes) {
+        const p = visible.find(row => row.day === annotation.date);
+        if (!p) continue;
+        const marker = shape("path", { d: `M${x(p)},14 l4.5,4.5 l-4.5,4.5 l-4.5,-4.5 Z`, fill: "var(--assets-accent)", "data-note-date": annotation.date });
+        const description = d.createElementNS(ns, "title"); description.textContent = `${annotation.date}：${annotation.text}`; marker.append(description);
+      }
+      paintData();
+      cursor = shape("g", { class: "asset-history-cursor", visibility: "hidden", "pointer-events": "none", "aria-hidden": "true" });
+      const guide = shape("line", { y1: 26, y2: bottom, stroke: "var(--assets-accent)", "stroke-width": 1, "stroke-dasharray": "4 3" }); cursor.append(guide);
+      const markers = graphSeries.map(id => { const dot = shape("circle", { r: 5.5, fill: colors[id], stroke: "var(--assets-bg)", "stroke-width": 2 }); cursor.append(dot); return dot; });
+      locatePoint = point => {
+        const xx = x(point); cursor.setAttribute("visibility", "visible"); guide.setAttribute("x1", xx); guide.setAttribute("x2", xx);
+        markers.forEach((dot, index) => { const value = pointValue(point, graphSeries[index]); dot.setAttribute("visibility", value == null ? "hidden" : "visible"); dot.setAttribute("cx", xx); dot.setAttribute("cy", value == null ? 26 : y(value)); });
+        const panelWidth = tooltip.offsetWidth, preferred = xx > width / 2 ? xx - panelWidth - 14 : xx + 14;
+        tooltip.style.left = `${Math.max(4, Math.min(width - panelWidth - 4, preferred))}px`;
+      };
+      const selectionLayer = shape("g", { "pointer-events": "none", "aria-hidden": "true", "data-range-selection": "true", visibility: "hidden" });
+      paintSelection = () => {
+        selectionLayer.replaceChildren();
+        selectionLayer.setAttribute("visibility", rangeAnchor == null ? "hidden" : "visible");
+        if (rangeAnchor == null || !visible[rangeAnchor] || !visible[rangeEnd]) return;
+        const a = x(visible[rangeAnchor]), b = x(visible[rangeEnd]);
+        const shade = shape("rect", { x: Math.min(a, b), y: 26, width: Math.abs(b - a), height: bottom - 26, fill: "var(--assets-accent)", "fill-opacity": .12 }); selectionLayer.append(shade);
+        for (const index of [rangeAnchor, rangeEnd]) {
+          const p = visible[index], xx = x(p);
+          selectionLayer.append(shape("line", { x1: xx, x2: xx, y1: 26, y2: bottom, stroke: "var(--assets-accent)", "stroke-width": 1.5 }));
+          for (const id of graphSeries) { const v = pointValue(p, id); if (v != null) selectionLayer.append(shape("circle", { cx: xx, cy: y(v), r: 6, fill: colors[id], stroke: "var(--assets-bg)", "stroke-width": 2 })); }
+        }
+      };
+      showPoint(visible.length - 1, false);
+      const getBounds = () => svgBounds || (svgBounds = svg.getBoundingClientRect());
+      const nearestPoint = event => {
+        if (!visible.length) return;
+        const bounds = getBounds(), ratio = (event.clientX - bounds.left) / bounds.width;
+        const targetAt = firstAt + (ratio * width - left) / (right - left) * (lastAt - firstAt);
+        let lo = 0, hi = visible.length;
+        while (lo < hi) { const mid = (lo + hi) >>> 1; if (visible[mid].at < targetAt) lo = mid + 1; else hi = mid; }
+        let nearest = Math.min(lo, visible.length - 1);
+        if (nearest > 0 && Math.abs(visible[nearest - 1].at - targetAt) <= Math.abs(visible[nearest].at - targetAt)) nearest--;
+        const nearestX = x(visible[nearest]);
+        for (let i = nearest + 1; i < visible.length && x(visible[i]) - nearestX <= 0.5; i++) nearest = i;
+        return nearest;
+      };
+      svg.onpointerenter = () => { svgBounds = svg.getBoundingClientRect(); };
+      svg.onpointerdown = event => {
+        if (!event.isPrimary || event.button !== 0 || visible.length < 2 || mode === "daily") return;
+        svgBounds = svg.getBoundingClientRect();
+        const index = nearestPoint(event);
+        if (rangeAnchor != null && (Math.abs(event.clientX - svgBounds.left - x(visible[rangeAnchor])) <= 14 || Math.abs(event.clientX - svgBounds.left - x(visible[rangeEnd])) <= 14)) {
+          if (Math.abs(index - rangeAnchor) < Math.abs(index - rangeEnd)) rangeAnchor = rangeEnd;
+        } else rangeAnchor = index;
+        rangeEnd = index; dragPointer = event.pointerId;
+        svg.focus({ preventScroll: true }); svg.setPointerCapture(dragPointer); showSelection();
+      };
       svg.onpointermove = event => {
         if (!visible.length) return;
-        const bounds = svg.getBoundingClientRect(), ratio = (event.clientX - bounds.left) / bounds.width;
-        const targetDay = firstDay + (ratio * width - left) / (right - left) * (lastDay - firstDay);
-        let nearest = 0; for (let i = 1; i < visible.length; i++) if (Math.abs(history.dayNumber(visible[i].at) - targetDay) < Math.abs(history.dayNumber(visible[nearest].at) - targetDay)) nearest = i;
-        showPoint(nearest);
+        const index = nearestPoint(event);
+        if (dragPointer === event.pointerId) {
+          if (index === rangeEnd) return;
+          rangeEnd = index; selected = index; showSelection();
+        } else if (rangeAnchor == null) {
+          if (index === hoveredIndex && !tooltip.hidden) return;
+          showPoint(index);
+        }
       };
+      svg.onpointerup = event => {
+        if (dragPointer !== event.pointerId) return;
+        rangeEnd = nearestPoint(event); selected = rangeEnd;
+        dragPointer = null; if (svg.hasPointerCapture(event.pointerId)) svg.releasePointerCapture(event.pointerId);
+        showSelection();
+      };
+      svg.onpointercancel = () => clearSelection();
+      svg.onlostpointercapture = () => { dragPointer = null; };
     }
-    svg.onkeydown = event => { if (["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) { event.preventDefault(); showPoint(event.key === "Home" ? 0 : event.key === "End" ? visible.length - 1 : selected + (event.key === "ArrowRight" ? 1 : -1)); } };
-    from.onchange = to.onchange = paintChart; diffCategory.onchange = paintDiff;
+
+    svg.onpointerleave = () => { svgBounds = null; if (d.activeElement !== svg) hidePoint(); };
+    svg.onfocus = () => { if (rangeAnchor == null) showPoint(selected); }; svg.onblur = hidePoint;
+    svg.onkeydown = event => {
+      if (event.key === "Escape") { clearSelection(); hidePoint(); }
+      else if (["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) {
+        event.preventDefault();
+        const next = Math.max(0, Math.min(visible.length - 1, event.key === "Home" ? 0 : event.key === "End" ? visible.length - 1 : selected + (event.key === "ArrowRight" ? 1 : -1)));
+        if (event.shiftKey && visible.length > 1 && mode !== "daily") { if (rangeAnchor == null) rangeAnchor = selected; rangeEnd = selected = next; showSelection(); }
+        else { clearSelection(); showPoint(next); }
+      }
+    };
+    from.onchange = to.onchange = () => { dataPage = 0; paintChart(); }; diffCategory.onchange = paintDiff;
+    diff.ontoggle = () => { if (!diff.open) { detailRevision++; diff.removeAttribute("aria-busy"); diffBody.replaceChildren(); } else paintDiff(); };
+    dataDetails.ontoggle = paintData;
+    compareDetails.ontoggle = () => { if (compareDetails.open) { paintOptions(); paintDiff(); } };
     baselineSelect.onchange = () => { baselineId = baselineSelect.value; baseline = [model.first, ...model.points].find(p => p?.id === baselineId) || null; paintComparison(); };
-    let resizeWidth = 0;
-    const observer = new root.ResizeObserver(entries => { const w = entries[0].contentRect.width; if (w > 0 && w !== resizeWidth) { resizeWidth = w; paintChart(); } }); observer.observe(svg);
-    return { element, destroy() { observer.disconnect(); }, update(value) {
-      state = value;
-      if (!state.current?.config || state.current.snapshot.schema !== 2) { element.hidden = true; signature = ""; return; }
-      element.hidden = false;
-      const scope = `${state.current.snapshot.server}:${state.current.snapshot.characterId}`;
-      if (scope !== lastScope) { baselineId = ""; days = "all"; from.value = to.value = ""; lastScope = scope; diff.open = false; }
-      const next = JSON.stringify([state.current.snapshot.fingerprint, state.current.snapshot.rulesId, history.dayKey(state.current.snapshot.observedAt), state.data?.entries?.map(e => e.snapshot.id), state.data?.first?.snapshot.id, state.names, state.error]);
-      if (next === signature) return; signature = next;
-      model = history.build(state.data?.entries || [], state.current, "native", state.data?.first);
-      const options = [...new Map([model.first, ...model.points].filter(p => p && p.at < model.current.at).map(p => [p.id, p])).values()];
-      baseline = options.find(p => p.id === baselineId) || model.baseline; baselineId = baseline?.id || "";
-      baselineSelect.replaceChildren();
-      if (!options.length) { const o = el("option", "尚无较早的同口径记录"); o.value = ""; baselineSelect.append(o); }
-      for (const p of options) { const o = el("option", timestamp(p.at)); o.value = p.id; baselineSelect.append(o); }
-      baselineSelect.value = baselineId; baselineSelect.disabled = !options.length;
-      note.textContent = ["使用各次采集时的游戏原生市场价格；资产变化包含市价波动，不等同于交易利润。", state.data?.legacyCount ? `另保留 ${state.data.legacyCount} 条旧报价记录，可从备份导出；不混入本图。` : "", state.error || "", model.current.values.total == null ? "当前总资产尚未完整估值，图表与比较中显示为 —。" : ""].filter(Boolean).join(" ");
-      paintComparison(); paintChart();
-    } };
+
+    let resizeSize = "";
+    const observer = new root.ResizeObserver(entries => {
+      const { width, height } = entries[0].contentRect, size = `${width}:${height}`;
+      svgBounds = null;
+      if (width > 0 && size !== resizeSize) { resizeSize = size; paintChart(); }
+    });
+    observer.observe(svg);
+
+    return {
+      element,
+      ledger,
+      details,
+      notesBackup: analysisView.backup,
+      stats,
+      analysisControls,
+      notes: analysisView.notesPanel,
+      destroy() { stopped = true; detailRevision++; detailCache.clear(); detailPending.clear(); observer.disconnect(); analysisView.destroy(); },
+      update(value) {
+        state = value;
+        help.textContent = `按实际保存的采样时间绘图，当前每 ${state.samplingMinutes ?? 30} 分钟采样（默认 30 分钟）；手动采集保存的记录也会显示。时间为北京时间，缺失日期不连线，不补造离线采样。新增技能和神龛前后的总额口径不同，交界处断线且不计算增减；选择两边都有的类别可继续比较。每日变化单独按每天最后一条保存记录计算。悬停或使用左右方向键查看记录，按住横向拖动或 Shift＋方向键对比任意挂机区间时速，Esc 清除选区。`;
+        historyError.textContent = state.error || (state.data?.complete === false ? `正在分批建立历史索引，已载入 ${state.data.summaries?.length || 0} 条采样；已有记录和历史价格保持不变。` : "");
+        element.setAttribute("aria-busy", String(state.data?.complete === false));
+        if (!state.current?.config || ![2, 3, 4].includes(state.current.snapshot.schema)) {
+          element.hidden = ledger.hidden = true; clearSelection(); stats.replaceChildren(); stats.hidden = analysisControls.hidden = true;
+          note.textContent = ""; model = rawModel = null; seriesSignature = liveSignature = ""; lastScope = lastDayKey = "";
+          detailRevision++; detailCache.clear(); detailPending.clear(); chosen = [...analysis.categoryIds]; notes = []; analysisView.update(null); return;
+        }
+        element.hidden = ledger.hidden = false; stats.hidden = analysisControls.hidden = false;
+        const { snapshot, config } = state.current;
+        const scope = `${snapshot.server}:${snapshot.characterId}`;
+        if (scope !== lastScope) {
+          detailRevision++; detailCache.clear(); detailPending.clear(); optionsSignature = ""; dataPage = 0;
+          chosen = [...analysis.categoryIds]; notes = []; rawModel = null; seriesSignature = liveSignature = ""; baselineId = ""; days = "all";
+          from.value = to.value = ""; dates.hidden = true; lastScope = scope; lastDayKey = ""; diff.open = false; compareDetails.open = false;
+        }
+        analysisView.update(snapshot, state.spriteBase);
+
+        const summaries = state.data?.summaries, entries = state.data?.entries;
+        const dayKey = history.dayKey(snapshot.observedAt);
+        const maxSavedAt = summaries?.at(-1)?.observedAt ?? entries?.at(-1)?.snapshot?.observedAt ?? 0;
+        const nextSeriesSig = [
+          scope, dayKey, state.historyRevision ?? "",
+          summaries?.length ?? "", summaries?.[0]?.id ?? "", summaries?.at(-1)?.id ?? "",
+          entries?.length ?? "", entries?.[0]?.snapshot?.id ?? "", entries?.at(-1)?.snapshot?.id ?? "",
+          state.data?.first?.snapshot?.id ?? "", state.data?.count ?? "", state.data?.legacyCount ?? "", state.data?.complete ?? "", state.error ?? ""
+        ].join("|");
+        const namesKey = state.namesRevision ?? Object.keys(state.names || {}).length;
+        const nextLiveSig = `${snapshot.fingerprint}|${snapshot.rulesId}|${namesKey}`;
+
+        if (nextSeriesSig === seriesSignature && nextLiveSig === liveSignature) return;
+
+        // Fast O(1) live-tick path: saved history series did not change, so skip rebuilding thousands of points and keep the SVG chart untouched!
+        if (rawModel && nextSeriesSig === seriesSignature && dayKey === lastDayKey && snapshot.observedAt >= maxSavedAt) {
+          liveSignature = nextLiveSig;
+          const rawCurrent = pointFromValuation(snapshot, config, state.valuation, "known");
+          const yesterday = rawModel.daily.filter(p => history.dayNumber(p.at) === history.dayNumber(rawCurrent.at) - 1).at(-1);
+          rawModel = { ...rawModel, current: rawCurrent, today: history.pointChange(rawCurrent, yesterday).amount };
+          if (chosen.length === analysis.categoryIds.length) {
+            model = rawModel;
+          } else {
+            const single = analysis.select({ ...rawModel, points: [], first: null, baseline: rawModel.baseline, daily: yesterday ? [yesterday] : [] }, chosen);
+            model = { ...model, current: single.current, today: single.today };
+          }
+          baseline = [model.first, ...model.points].find(p => p?.id === baselineId) || model.baseline;
+          note.textContent = ["图表和分项仅汇总各次记录中已有官方价格的资产，缺价物品保留为未估值。变化包含数量、市价和可估值范围的变化，不等同于交易利润。", state.data?.legacyCount ? `另保留 ${state.data.legacyCount} 条旧报价记录，可从备份导出；不混入本图。` : "", state.error || "", `当前 ${model.current.unpriced} 项未估值；可在图表数据中核对各次采样的未估值项数。`].filter(Boolean).join(" ");
+          paintComparison();
+          return;
+        }
+
+        seriesSignature = nextSeriesSig;
+        liveSignature = nextLiveSig;
+        lastDayKey = dayKey;
+        rawModel = summaries ? history.buildSummaries(summaries, state.current, "known")
+          : buildHistory(entries || [], state.current, "native", state.data?.first, "known");
+        model = analysis.select(rawModel, chosen);
+        baseline = [model.first, ...model.points].find(p => p?.id === baselineId) || model.baseline;
+        paintOptions();
+        note.textContent = ["图表和分项仅汇总各次记录中已有官方价格的资产，缺价物品保留为未估值。变化包含数量、市价和可估值范围的变化，不等同于交易利润。", state.data?.legacyCount ? `另保留 ${state.data.legacyCount} 条旧报价记录，可从备份导出；不混入本图。` : "", state.error || "", `当前 ${model.current.unpriced} 项未估值；可在图表数据中核对各次采样的未估值项数。`].filter(Boolean).join(" ");
+        paintComparison();
+        paintChart();
+      }
+    };
   }
   app.assetHistoryUI = Object.freeze({ create });
 })(globalThis);
@@ -1599,146 +3238,498 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
 (function initAssetUI(root) {
   "use strict";
   const app = root.MWILayuAssetsPlugin, core = root.MWILayuAssets.core;
-  const labels = { cash: "金币", inventory: "库存", equipped: "穿戴装备", other: "其他位置", market: "市场资产", houses: "房屋" };
+  const labels = { cash: "金币", inventory: "库存", equipped: "穿戴装备", other: "其他位置", market: "市场资产", houses: "房屋", abilities: "技能", shrines: "神龛" };
+  const sunkIds = new Set(["houses", "abilities", "shrines"]);
   const roomNames = { dairy_barn: "牛棚", garden: "花园", log_shed: "伐木屋", forge: "锻造厂", workshop: "工坊", sewing_parlor: "缝纫室", kitchen: "厨房", brewery: "酿造厂", laboratory: "实验室", observatory: "天文台", dining_room: "餐厅", library: "图书馆", dojo: "道场", armory: "军械库", gym: "健身房", archery_range: "射箭场", mystical_study: "神秘研究室" };
   const money = n => n == null ? "未估值" : n.toLocaleString("zh-CN", { maximumFractionDigits: 2 });
   const time = n => typeof n === "number" && n > 0 ? new Date(n).toLocaleString("zh-CN") : "尚未保存";
-  function create({ onRefresh, onExport, onImport }) {
+
+  function create({ onRefresh, onExport, onImport, onSamplingChange }) {
     const document = root.document;
     const el = (tag, text, cls) => { const node = document.createElement(tag); if (text != null) node.textContent = text; if (cls) node.className = cls; return node; };
-    const element = el("section", null, "mwi-assets-panel mwi-assets-panel"); element.id = "mwi-assets-panel";
-    element.hidden = true; element.setAttribute("role", "tabpanel"); element.setAttribute("aria-label", "资产");
-    const style = el("style"); style.textContent = `
-.mwi-assets-panel .asset-header{padding:10px 14px;display:flex;flex-wrap:wrap;align-items:center;gap:12px;background:var(--assets-header);border-bottom:1px solid var(--assets-line)}
-.mwi-assets-panel .asset-header h2{margin:0;margin-right:auto}
-.mwi-assets-panel .asset-body{overflow:auto;min-height:0;flex:1;padding:14px}
-.mwi-assets-panel .asset-summary{display:flex;flex-wrap:wrap;gap:10px 28px;margin:8px 0 14px;font-variant-numeric:tabular-nums}
-.mwi-assets-panel .asset-summary strong{font-size:14px}
-.mwi-assets-panel .asset-categories{display:flex;flex-wrap:wrap;gap:6px;padding-block:8px;border-block:1px solid var(--assets-line)}
-.mwi-assets-panel .asset-controls{display:flex;align-items:center;flex-wrap:wrap;gap:10px;margin-block:12px}
-.mwi-assets-panel .asset-controls label{display:flex;gap:6px;align-items:center}
-.mwi-assets-panel .asset-table{font:inherit;width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums;min-width:690px}
-.mwi-assets-panel .asset-table :is(th,td){padding:8px;text-align:left;border-bottom:1px solid var(--assets-line);vertical-align:top}
-.mwi-assets-panel .asset-table th{color:var(--assets-muted);font-weight:500;background:var(--assets-header);position:sticky;top:0}
-.mwi-assets-panel .asset-table .asset-number{text-align:right;white-space:nowrap}
-.mwi-assets-panel .asset-table td:first-child{min-width:170px;max-width:300px;overflow-wrap:anywhere}
-.mwi-assets-panel .asset-table td small{display:block;color:var(--assets-muted);font-size:11px}
-.mwi-assets-panel .asset-scroll{overflow:auto;max-width:100%;max-height:540px}
-.mwi-assets-panel .asset-warning{color:#fbbf24;white-space:pre-line;overflow-wrap:anywhere}
-.mwi-assets-panel .asset-empty{padding:24px 0}
-.mwi-assets-panel .asset-pager{display:flex;gap:12px;align-items:center;margin-block:12px;flex-wrap:wrap}
-.mwi-assets-panel .asset-houses>details{border-bottom:1px solid var(--assets-line);padding:10px 0}
-.mwi-assets-panel .asset-houses summary{font-size:12px;line-height:1.8}
-.mwi-assets-panel .asset-backup{border-top:1px solid var(--assets-line);margin-top:20px;padding-top:12px}
-.mwi-assets-panel .asset-backup p{max-width:72ch}
-.mwi-assets-panel .mwi-assets-item-icon{width:20px;height:20px;flex-shrink:0}
-.mwi-assets-panel .mwi-assets-item-label{display:inline-flex;align-items:center;gap:5px}
-@container assets-workspace (max-width:480px){.mwi-assets-panel .asset-body{padding:10px}.mwi-assets-panel .asset-controls label{width:100%}.mwi-assets-panel .asset-controls input{flex:1;min-width:0}}
-`;
-    const header = el("header", null, "asset-header"), refresh = el("button", "重新采集并更新行情"); refresh.type = "button";
-    header.append(el("h2", "资产总览"), refresh);
-    const body = el("div", null, "asset-body"), status = el("p"), warning = el("p", null, "asset-warning"); warning.setAttribute("role", "status");
-    const summary = el("div", null, "asset-summary"), categories = el("nav", null, "asset-categories"); categories.setAttribute("aria-label", "资产分类");
-    const controls = el("div", null, "asset-controls"), query = el("input"), policy = el("select"), sort = el("select");
-    query.type = "search"; query.placeholder = "物品名称或标识";
+    const element = el("section", null, "mwi-assets-panel"); element.id = "mwi-assets-panel";
+    element.hidden = true; element.setAttribute("role", "tabpanel"); element.setAttribute("aria-label", "资产助手");
+
+    // Top Header + Unified Navigation
+    const header = el("header", null, "asset-header"), refresh = el("button", "立即采集", "asset-refresh-btn");
+    refresh.type = "button"; refresh.setAttribute("aria-label", "重新采集并更新行情"); refresh.title = "立即采集当前角色资产并更新行情";
+    const identity = el("div", null, "asset-identity"), briefStatus = el("span", "等待角色数据", "asset-status");
+    const identityCopy = el("div", null, "asset-identity-copy"); identityCopy.append(el("h2", "资产助手"), briefStatus);
+    const symbol = document.createElementNS("http://www.w3.org/2000/svg", "svg"); symbol.setAttribute("viewBox", "0 0 24 24"); symbol.setAttribute("aria-hidden", "true"); symbol.classList.add("asset-app-symbol");
+    const symbolPath = document.createElementNS("http://www.w3.org/2000/svg", "path"); symbolPath.setAttribute("d", "M4 17v-5m5 5V7m5 10v-7m5 7V4"); symbol.append(symbolPath);
+    identity.append(symbol, identityCopy);
+    const headerActions = el("div", null, "asset-header-actions"); headerActions.append(refresh);
+    header.append(identity, headerActions);
+
+    const navigation = el("nav", null, "asset-navigation"); navigation.setAttribute("aria-label", "资产视图");
+    const body = el("div", null, "asset-body"), status = el("p", null, "asset-record-status"), warning = el("p", null, "asset-warning"); warning.setAttribute("role", "status");
+
+    // 1. Overview Tab — Full-Width Chart AT THE VERY TOP (#1 Position)
+    const overview = el("section", null, "asset-overview"); overview.setAttribute("aria-label", "资产概览");
+    const heroSplit = el("div", null, "asset-hero-split asset-metrics");
+    const heroWealth = el("section", null, "asset-hero-wealth"); heroWealth.setAttribute("aria-label", "身家与构成");
+    const wealthTop = el("div", null, "asset-wealth-top");
+    const summary = el("div", null, "asset-summary asset-metric");
+    const walletCard = el("div", null, "asset-wallet-card"), cashSummary = el("div", null, "asset-metric asset-cash-summary"), marketMini = el("div", null, "asset-market-mini");
+    walletCard.append(cashSummary, marketMini);
+    wealthTop.append(summary, walletCard);
+
+    const dnaSection = el("div", null, "asset-dna-section");
+    const dnaSummary = el("div", null, "asset-dna-summary"), dnaTrack = el("div", null, "asset-dna-track");
+    dnaTrack.setAttribute("aria-hidden", "true");
+    const allocation = el("div", null, "asset-allocation"), allocationMeta = el("div", null, "asset-allocation-meta");
+    const allocationRing = el("div", null, "asset-allocation-ring"), allocationHole = el("div", null, "asset-allocation-hole"), allocationLabel = el("div", null, "asset-allocation-label"), largest = el("div", null, "asset-allocation-largest");
+    allocationRing.setAttribute("aria-hidden", "true"); allocationRing.append(allocationHole);
+    allocationMeta.append(allocationRing, allocationLabel);
+    allocation.append(allocationMeta, largest);
+    const distributionList = el("div", null, "asset-distribution-list");
+    dnaSection.append(dnaSummary, dnaTrack, allocation, distributionList);
+    heroWealth.append(wealthTop, dnaSection);
+
+    const historyView = app.assetHistoryUI.create();
+    const heroLens = el("section", null, "asset-hero-lens"); heroLens.setAttribute("aria-label", "收益观察透镜与时速");
+    const lensHeader = el("div", null, "asset-lens-header");
+    lensHeader.append(el("h3", "收益观察透镜与变化时速"));
+    heroLens.append(lensHeader, historyView.analysisControls, historyView.stats);
+    heroSplit.append(heroWealth, heroLens);
+
+    const holdings = el("section", null, "asset-holdings"), holdingsHeader = el("div", null, "asset-section-header"), holdingsBody = el("div"), allHoldings = el("button", "查看全部");
+    allHoldings.type = "button"; allHoldings.setAttribute("aria-label", "查看全部资产");
+    holdingsHeader.append(el("h3", "主要资产 Top 5"), allHoldings);
+    holdings.append(holdingsHeader, holdingsBody);
+
+    const mainGrid = el("div", null, "asset-overview-grid asset-overview-equal");
+    mainGrid.append(historyView.ledger, holdings);
+    overview.append(historyView.element, heroSplit, mainGrid, historyView.notes);
+
+    // 2. Details Tab
+    const detailView = el("section", null, "asset-detail-view"); detailView.setAttribute("aria-label", "资产明细");
+    const detailHeader = el("div", null, "asset-section-header"), filterSummary = el("div", null, "asset-filter-summary");
+    detailHeader.append(el("h3", "仓库盘点与资产明细"), filterSummary);
+    const categories = el("nav", null, "asset-categories"); categories.setAttribute("aria-label", "资产分类");
+    const quickLenses = el("div", null, "asset-quick-lenses"); quickLenses.setAttribute("role", "group"); quickLenses.setAttribute("aria-label", "盘点快捷筛选");
+    const controls = el("div", null, "asset-controls"), controlsInputs = el("div", null, "asset-controls-inputs"), query = el("input"), sort = el("select");
+    query.type = "search"; query.placeholder = "搜索物品名称或 HRID";
     function field(title, input) { const label = el("label", title); label.append(input); return label; }
-    for (const [value, title] of [["native", "游戏原生市场价格"]]) { const option = el("option", title); option.value = value; policy.append(option); }
     for (const [value, title] of [["value", "价值从高到低"], ["name", "物品名称"], ["missing", "未估值优先"]]) { const option = el("option", title); option.value = value; sort.append(option); }
     const sortField = field("排序", sort);
-    controls.append(field("搜索", query), field("估值口径", policy), sortField);
-    const note = el("p", "按游戏原生市场价格估值，不保证全部库存能按此价成交。房屋按当前材料价格计算从零建到当前等级的重建价值。");
+    controlsInputs.append(field("搜索", query), sortField);
+    controls.append(controlsInputs);
     const results = el("div"), pager = el("div", null, "asset-pager"), prev = el("button", "上一页"), next = el("button", "下一页"), pageLabel = el("span");
     prev.type = next.type = "button"; pager.append(prev, pageLabel, next);
-    const backup = el("details", null, "asset-backup"); backup.append(el("summary", "数据保存、同步与备份"));
-    backup.append(el("p", "数据仅保存在当前浏览器。同一游戏域名下，兼容插件共用资产记录；多个页面只由一个采集者写入同一角色。不同域名或浏览器可通过备份迁移，服务器和角色记录始终分开。"));
-    backup.append(el("p", "保存物品位置与数量、订单、房屋逐级材料、行情时间及配置版本。变化时保存完整快照，无变化每五分钟留存一次。未观察到的离线过程不会补造。"));
-    const usage = el("p"); backup.append(usage);
+    detailView.append(detailHeader, categories, quickLenses, controls, results, pager);
+
+    // 3. Progression Tab
+    const progressionView = el("section", null, "asset-progression-view"); progressionView.setAttribute("aria-label", "基建沉淀");
+    const progressionSummaryCard = el("section", null, "asset-progression-card"), progressionGrid = el("div", null, "asset-progression-grid");
+    progressionView.append(progressionSummaryCard, progressionGrid);
+
+    // 4. Management Tab
+    const management = el("section", null, "asset-management"); management.setAttribute("aria-label", "数据管理");
+    const samplingControls = el("form", null, "asset-controls"), samplingInput = el("input"), saveSampling = el("button", "保存周期"), samplingStatus = el("span");
+    samplingInput.type = "number"; samplingInput.min = "1"; samplingInput.max = "1440"; samplingInput.step = "1"; samplingInput.required = true;
+    samplingInput.value = String(root.MWILayuAssets.sampling.defaultMinutes); samplingInput.style.width = "6em";
+    samplingStatus.setAttribute("role", "status"); saveSampling.type = "submit";
+    samplingControls.append(field("历史采样周期（分钟）", samplingInput), saveSampling, samplingStatus);
+    const usage = el("p"), quotaBar = el("div", null, "asset-quota-bar"), quotaFill = el("span");
+    quotaBar.hidden = true; quotaBar.setAttribute("aria-hidden", "true"); quotaBar.append(quotaFill);
+    let renderedMinutes = null;
+
+    const backup = el("details", null, "asset-backup asset-management-wide"); backup.open = true;
+    backup.append(el("summary", "角色资产备份与合并"));
     const exportButton = el("button", "导出当前角色资产备份"), file = el("input"), importStatus = el("p"), apply = el("button", "合并导入记录");
     exportButton.type = apply.type = "button"; apply.hidden = true; file.type = "file"; file.accept = ".json,application/json";
-    const backupControls = el("div", null, "asset-controls"); backupControls.append(exportButton, field("选择资产备份", file), apply); backup.append(backupControls, importStatus);
-    const historyView = app.assetHistoryUI.create();
-    body.append(status, warning, summary, note, historyView.element, el("h3", "当前资产明细"), categories, controls, results, pager, backup); element.append(style, header, body); document.body.append(element);
-    let state = {}, category = "all", page = 0, tableSignature = "", importData = null, stopped = false;
-    let filterButtons = {}, roomOpen = new Set();
+    const backupControls = el("div", null, "asset-controls"); backupControls.append(exportButton, field("选择资产备份", file), apply);
+    backup.append(backupControls, importStatus);
+
+
+    const samplingCard = el("section", null, "asset-management-card");
+    samplingCard.append(el("h3", "历史采样与存储配额"), samplingControls, usage, quotaBar);
+    management.append(samplingCard, historyView.notesBackup, backup);
+
+    // 5. Unified Documentation & Rules Tab ("说明")
+    const docsView = el("section", null, "asset-docs-view"); docsView.setAttribute("aria-label", "口径与操作说明");
+    function docCard(heading, items, wide = false) {
+      const card = el("section", null, `asset-docs-card${wide ? " asset-docs-wide" : ""}`);
+      card.append(el("h3", heading));
+      const ul = el("ul", null, "asset-docs-list");
+      for (const [lead, rest] of items) {
+        const li = el("li"); li.append(el("strong", `${lead}：`), document.createTextNode(rest)); ul.append(li);
+      }
+      card.append(ul);
+      return card;
+    }
+    const diagCard = el("section", null, "asset-docs-card asset-docs-wide");
+    diagCard.append(el("h3", "当前采集状态与历史诊断"), status, historyView.details);
+    const rulesDoc = docCard("资产估值与特殊折算口径", [
+      ["市场物品与金币", "按当次采集的游戏官方原生市场价格估值（金币按 1 计价），不保证全部库存能按此价立即成交"],
+      ["实习护符固定价", "各类、各强化等级实习护符统一按 250,000 金币/个固定估值，不改写旧规则快照"],
+      ["房屋累计重建", "按当前材料价格计算 0 → 当前等级的全部累计材料成本；已消耗材料不再重复计入库存"],
+      ["技能与公会神龛", "技能按当前等级门槛经验折算技能书（含学习的 1 本，保留一位小数，不计本级进度）；神龛为全公会共享累计升级投入（非个人可售资产），信用点取原生价格下最便宜的材料兑换成本"],
+      ["缺价与主要资产", "缺少报价的物品保留为「未估值」，绝不按 0 填补；主要资产 Top 5 仅排非金币、非房屋材料的已知价值单项"]
+    ]);
+    const interactDoc = docCard("观察透镜、走势测速与变动账本", [
+      ["流通与基建基因条", "实心色段代表可支配流通资产（金币、库存、穿戴装备、市场资产、其他位置），斜纹色段代表基建沉淀（房屋、技能、神龛）；点击任意类别直达明细"],
+      ["收益观察透镜", "纯搬砖产出（排除穿戴装备涨跌与房/技/龛）、可流通身家、不含房屋及自定义勾选仅作用于变化指标、每小时速率、走势图与变动账本，完整总资产与金币余额保持不变"],
+      ["区间拖拽测速", "在走势图按住鼠标横向拖动（或聚焦后按 Shift＋左右方向键/Home/End）可对比任意两保存时刻的净增减与平均每小时变化速率，按 Esc 清除选区"],
+      ["变动账本与非利润声明", "变动账本点击任意分类可按需加载物品级数量与估值增减；所有资产变化均包含数量变化与市价波动，不等同于交易利润"]
+    ]);
+    const storageDoc = docCard("采样周期、本地同步与备份规则", [
+      ["自动采样与手动采集", "默认每 30 分钟保存一次历史快照（可在数据管理设为 1–1440 分钟），当前视图每 5 秒刷新；点击「立即采集」会立刻保存并重新计时，关闭游戏期间不补造离线记录"],
+      ["本地隔离与多页协同", "数据仅保存在当前浏览器 IndexedDB，按服务器与角色严格隔离；同一域名多开页签自动选举单一采集者写入并同步通知"],
+      ["资产与备注双备份", "资产备份包含完整快照链、配置与历史每次原生报价，合并导入自动校验去重；日期备注单独备份（每日最多 500 字，无采样日也可备注），合并仅补充空缺日期并保留已有同日备注"]
+    ], true);
+    docsView.append(diagCard, rulesDoc, interactDoc, storageDoc);
+
+    let state = {}, category = "all", quickLens = "all", page = 0, importData = null, stopped = false;
+    let overviewSignature = "", holdingsSignature = "", progressionSignature = "", tableSignature = "";
+    let cachedSprite = "", cachedValKey = "", cachedValuation = null;
+    let filterButtons = {}, quickButtons = {}, distributionButtons = {}, roomOpen = new Set();
+
+    const sections = { overview, details: detailView, progression: progressionView, management, docs: docsView }, viewButtons = {};
+    function showView(id) {
+      for (const [key, section] of Object.entries(sections)) { section.hidden = key !== id; viewButtons[key].setAttribute("aria-pressed", String(key === id)); }
+      body.scrollTop = 0;
+      if (id === "progression" && state.snapshot && state.config) render();
+    }
+    for (const [id, title] of [["overview", "概览"], ["details", "资产明细"], ["progression", "基建沉淀"], ["management", "数据管理"], ["docs", "说明"]]) {
+      const btn = el("button", title); btn.type = "button"; btn.dataset.assetView = id;
+      btn.onclick = () => showView(id); viewButtons[id] = btn; navigation.append(btn);
+    }
+    showView("overview");
+
+    body.append(warning, overview, detailView, progressionView, management, docsView);
+    element.append(header, navigation, body);
+    document.body.append(element);
+
+    allHoldings.onclick = () => { category = "all"; quickLens = "all"; page = 0; query.value = ""; showView("details"); render(); query.focus(); };
+
+    for (const [id, label] of [["all", "全部状态"], ["sellable", "库存可交易清仓"], ["unclaimed", "市场待领取"], ["unpriced", "仅看未估值"]]) {
+      const btn = el("button", label); btn.type = "button"; btn.dataset.quickLens = id;
+      btn.onclick = () => { quickLens = id; if (id === "sellable") category = "inventory"; if (id === "unclaimed") category = "market"; page = 0; render(); };
+      quickButtons[id] = btn; quickLenses.append(btn);
+    }
+
     const roomLabel = house => roomNames[house.houseRoomHrid.split("/").pop()] || house.name;
     function sprite() {
+      if (cachedSprite) return cachedSprite;
       for (const use of document.querySelectorAll('use[href*="items_sprite"],use[xlink\\:href*="items_sprite"]')) {
         const url = new URL(use.getAttribute("href") || use.getAttribute("xlink:href"), root.location.href);
-        if (url.origin === root.location.origin && /^\/static\/media\/items_sprite\.[a-z0-9]+\.svg$/.test(url.pathname)) return url.pathname;
+        if (url.origin === root.location.origin && /^\/static\/media\/items_sprite\.[a-z0-9]+\.svg$/.test(url.pathname)) {
+          cachedSprite = url.pathname;
+          return cachedSprite;
+        }
       }
       return "";
     }
-    function table(lines, spriteBase) {
-      const region = el("div", null, "asset-scroll"); region.tabIndex = 0; region.setAttribute("role", "region"); region.setAttribute("aria-label", "资产明细，可横向滚动");
-      const table = el("table", null, "asset-table"), head = el("thead"), row = el("tr"), body = el("tbody");
-      for (const name of ["物品 / 强化等级", "归属", "数量", "参考单价", "价值", "行情依据"]) { const th = el("th", name); th.scope = "col"; row.append(th); }
-      head.append(row); table.append(head, body); region.append(table);
+
+    function table(lines, spriteBase, className = "asset-table") {
+      const region = el("div", null, "asset-scroll"); region.tabIndex = 0; region.setAttribute("role", "region");
+      region.setAttribute("aria-label", className === "asset-table" ? "资产明细，可横向滚动" : "主要资产，可横向滚动");
+      const tbl = el("table", null, className), head = el("thead"), row = el("tr"), tbody = el("tbody");
+      for (const name of ["物品", "数量", "参考单价", "价值"]) { const th = el("th", name); th.scope = "col"; row.append(th); }
+      head.append(row); tbl.append(head, tbody); region.append(tbl);
+      const frag = document.createDocumentFragment();
       for (const line of lines) {
         const tr = el("tr"), nameCell = el("td");
         const name = state.names?.[line.itemHrid] || line.name;
         nameCell.append(app.itemUI.identity(line, spriteBase, name + (line.enhancementLevel ? ` +${line.enhancementLevel}` : "")));
-        const location = line.houseRoomHrid ? roomNames[line.houseRoomHrid.split("/").pop()] || line.houseRoomHrid : line.category === "inventory" ? "库存" : line.category === "cash" ? "随身" : line.category === "equipped" ? "穿戴装备" : line.location;
-        const locationCell = el("td", location); locationCell.title = line.location; if (line.listingId) locationCell.append(el("small", `订单 ${line.listingId}`));
-        const basis = el("td", line.reason || (line.itemHrid === core.coin ? "实际金额" : `${state.snapshot.nativeMarket?.source || "游戏原生价格缺失"}`));
-        if (line.itemHrid !== core.coin && state.snapshot.nativeMarket?.observedAt) basis.append(el("small", `采集 ${time(state.snapshot.nativeMarket.observedAt)}`));
-        tr.append(nameCell, locationCell, el("td", line.count == null ? "未知" : money(line.count), "asset-number"),
-          el("td", money(line.price), "asset-number"), el("td", money(line.subtotal), "asset-number"), basis);
-        body.append(tr);
+        const location = line.houseRoomHrid
+          ? roomNames[line.houseRoomHrid.split("/").pop()] || line.houseRoomHrid
+          : line.category === "market"
+            ? `${line.location}${line.listingId ? ` · #${line.listingId}` : ""}`
+            : (line.category === "abilities" || line.category === "shrines")
+              ? line.location
+              : line.category === "inventory" ? "库存" : line.category === "cash" ? "随身" : labels[line.category] || line.location;
+        nameCell.append(el("small", location));
+        nameCell.title = `${line.location}${line.listingId ? ` · 订单 ${line.listingId}` : ""}`;
+        const priceCell = el("td", money(line.price), "asset-number"), valueCell = el("td", money(line.subtotal), "asset-number asset-value");
+        priceCell.title = line.reason || (line.itemHrid === core.coin ? "实际金额" : `${line.category === "shrines" ? "原生价格折算的公会成本" : "游戏原生价格"} · ${time(state.snapshot.nativeMarket?.observedAt)}`);
+        tr.append(nameCell, el("td", line.count == null ? "未知" : money(line.count), "asset-number"), priceCell, valueCell);
+        frag.append(tr);
       }
+      tbody.append(frag);
       return region;
     }
+
+    function renderProgression(valuation, base, namesKey) {
+      const sig = `${state.snapshot.fingerprint}|${state.snapshot.rulesId}|${namesKey}|${base}`;
+      if (sig === progressionSignature) return;
+      progressionSignature = sig;
+      const hasAbilities = state.snapshot.schema >= 4;
+      const sunkKnown = core.amount((valuation.totals.houses || 0) + (valuation.totals.abilities || 0) + (valuation.totals.shrines || 0));
+      progressionSummaryCard.replaceChildren(el("h3", `基建沉淀合计 · ${money(sunkKnown)}`));
+      progressionGrid.replaceChildren();
+
+      const houseCard = el("section", null, "asset-progression-card");
+      const houseHead = el("div", null, "asset-section-header");
+      const jumpHouse = el("button", "逐级材料 →"); jumpHouse.type = "button";
+      jumpHouse.onclick = () => { category = "houses"; quickLens = "all"; page = 0; showView("details"); render(); };
+      houseHead.append(el("h3", `房屋重建 · ${money(valuation.totals.houses)}`), jumpHouse);
+      const houseList = el("div", null, "asset-progression-list");
+      for (const h of [...valuation.houses].sort((a, b) => b.known - a.known)) {
+        const r = el("div", null, "asset-progression-row");
+        r.append(el("span", `${roomLabel(h)} · ${h.level ?? "未知"} 级`), el("strong", `${money(h.known)}${h.complete ? "" : " + 未估值"}`));
+        houseList.append(r);
+      }
+      if (!houseList.children.length) houseList.append(el("p", "暂无已建造房屋。"));
+      houseCard.append(houseHead, houseList);
+
+      const abilityCard = el("section", null, "asset-progression-card");
+      abilityCard.append(el("h3", `技能折算 · ${valuation.totals.abilities == null ? "未采集" : money(valuation.totals.abilities)}`));
+      const abilityList = el("div", null, "asset-progression-list");
+      const abilityLines = valuation.lines.filter(l => l.category === "abilities").sort((a, b) => (b.subtotal ?? -1) - (a.subtotal ?? -1));
+      for (const line of abilityLines.slice(0, 12)) {
+        const r = el("div", null, "asset-progression-row");
+        r.append(app.itemUI.identity(line, base, `${state.names?.[line.itemHrid] || line.name}（${money(line.count)} 本）`), el("strong", money(line.subtotal)));
+        abilityList.append(r);
+      }
+      if (!abilityLines.length) abilityList.append(el("p", hasAbilities ? "暂无已学技能。" : "未采集。"));
+      abilityCard.append(abilityList);
+
+      const shrineCard = el("section", null, "asset-progression-card");
+      shrineCard.append(el("h3", `公会神龛 · ${valuation.totals.shrines == null ? "未采集" : money(valuation.totals.shrines)}`));
+      const shrineList = el("div", null, "asset-progression-list");
+      const shrineLines = valuation.lines.filter(l => l.category === "shrines").sort((a, b) => (b.subtotal ?? -1) - (a.subtotal ?? -1));
+      for (const line of shrineLines.slice(0, 12)) {
+        const r = el("div", null, "asset-progression-row");
+        r.append(app.itemUI.identity(line, base, `${state.names?.[line.itemHrid] || line.name} ×${money(line.count)}`), el("strong", money(line.subtotal)));
+        shrineList.append(r);
+      }
+      if (!shrineLines.length) shrineList.append(el("p", hasAbilities ? "暂无神龛投入。" : "未采集。"));
+      shrineCard.append(shrineList);
+
+      progressionGrid.append(houseCard, abilityCard, shrineCard);
+    }
+
     function render() {
       if (stopped) return;
       const { snapshot, config, savedAt, error, live } = state;
-      usage.textContent = state.storageUsage ? `当前游戏站点存储已用 ${money(state.storageUsage.usage / 1024 / 1024)} MB / 配额 ${money(state.storageUsage.quota / 1024 / 1024)} MB（包括其他游戏数据）。${state.storageUsage.usage >= state.storageUsage.quota * 0.8 ? "空间接近配额，请及时导出备份。" : ""}` : "浏览器可能清理站点存储，建议定期导出备份。";
-      status.textContent = snapshot ? `${snapshot.server} · 角色 ${snapshot.characterId} · 采集 ${time(snapshot.observedAt)} · 保存 ${time(savedAt)}${live ? "" : " · 上次记录"}` : "等待角色数据";
-      warning.textContent = error || "";
-      if (!snapshot || !config) {
-        historyView.update({}); summary.replaceChildren(); categories.replaceChildren(); filterButtons = {}; results.replaceChildren(el("p", "进入游戏后会自动采集全部资产，无需逐件打开物品。", "asset-empty"));
-        controls.hidden = pager.hidden = true; tableSignature = ""; return;
+      const minutes = state.samplingMinutes ?? root.MWILayuAssets.sampling.defaultMinutes;
+      if (renderedMinutes !== minutes) { samplingInput.value = String(minutes); renderedMinutes = minutes; }
+      samplingStatus.textContent = `每 ${minutes} 分钟保存${savedAt ? ` · 下次约 ${time(savedAt + minutes * 60000)}` : " · 首次采集后开始计时"}`;
+      if (state.storageUsage && state.storageUsage.quota > 0) {
+        const ratio = Math.min(100, Math.max(0, state.storageUsage.usage / state.storageUsage.quota * 100));
+        usage.textContent = `站点已用 ${money(state.storageUsage.usage / 1024 / 1024)} MB / 配额 ${money(state.storageUsage.quota / 1024 / 1024)} MB${ratio >= 80 ? "（接近配额，建议导出备份）" : ""}`;
+        quotaBar.hidden = false; quotaFill.style.width = `${Math.max(ratio, 1)}%`;
+      } else {
+        usage.textContent = "";
+        quotaBar.hidden = true;
       }
-      controls.hidden = false; sortField.hidden = category === "houses";
-      const valuation = core.evaluate(snapshot, config, policy.value), base = sprite();
+
+      status.textContent = snapshot ? `${snapshot.server} · 角色 ${snapshot.characterId} · 采集 ${time(snapshot.observedAt)} · 保存 ${time(savedAt)}${live ? "" : " · 上次记录"}` : "等待角色数据";
+      briefStatus.textContent = snapshot ? `角色 ${snapshot.characterId} · ${live ? savedAt ? "已保存" : "等待保存" : "上次记录"}` : "等待角色数据";
+      briefStatus.title = status.textContent;
+      warning.textContent = error || "";
+
+      if (!snapshot || !config) {
+        historyView.update({});
+        summary.replaceChildren(el("p", "进入游戏后，资产会自动出现在这里。", "asset-empty"));
+        cashSummary.replaceChildren(el("span", "金币余额", "asset-metric-label"), el("strong", "—"));
+        marketMini.replaceChildren(el("span", "市场挂单 —"));
+        dnaSummary.replaceChildren(); dnaTrack.replaceChildren();
+        holdingsBody.replaceChildren(el("p", "等待资产数据", "asset-empty"));
+        overviewSignature = holdingsSignature = progressionSignature = tableSignature = cachedValKey = ""; cachedValuation = null;
+        allocationRing.style.background = "var(--assets-line)"; allocationLabel.replaceChildren(el("strong", "—"), el("span", "等待数据"));
+        largest.replaceChildren(); distributionList.replaceChildren(); distributionButtons = {};
+        categories.replaceChildren(); filterButtons = {}; filterSummary.textContent = "";
+        results.replaceChildren(el("p", "进入游戏后会自动采集全部资产。", "asset-empty"));
+        progressionSummaryCard.replaceChildren(el("p", "等待资产数据", "asset-empty")); progressionGrid.replaceChildren();
+        controls.hidden = quickLenses.hidden = pager.hidden = true; return;
+      }
+
+      controls.hidden = false;
+      sortField.hidden = category === "houses";
+      quickLenses.hidden = category === "houses";
+
+      // Evaluate snapshot at most ONCE per cryptographic snapshot ID + rules ID!
+      const valKey = `${snapshot.id}|${snapshot.rulesId}`;
+      if (valKey !== cachedValKey || !cachedValuation) {
+        cachedValuation = core.evaluate(snapshot, config, "native");
+        cachedValKey = valKey;
+      }
+      const valuation = cachedValuation, base = sprite();
+      const namesKey = state.namesRevision ?? Object.keys(state.names || {}).length;
       const stale = snapshot.nativeMarket?.observedAt && Date.now() - snapshot.nativeMarket.observedAt >= 300000;
-      historyView.update({ current: { snapshot, config }, data: state.historyData, error: state.historyError, names: state.names, spriteBase: base });
+
+      historyView.update({
+        current: { snapshot, config },
+        valuation,
+        data: state.historyData,
+        historyRevision: state.historyRevision,
+        error: state.historyError,
+        samplingMinutes: minutes,
+        names: state.names,
+        namesRevision: namesKey,
+        spriteBase: base,
+        loadEntry: state.loadHistoryEntry
+      });
+
       warning.textContent = [error, ...valuation.issues, valuation.unpriced ? `${valuation.unpriced} 项未估值；合计只包含已知价值。` : "", stale ? "原生价格已超过五分钟未成功刷新，请留意采集时间。" : ""].filter(Boolean).join("\n");
-      summary.replaceChildren(el("strong", `${valuation.complete ? "总资产" : "已估值合计"} ${money(valuation.knownTotal)}`), el("span", `非房屋资产 ${money(valuation.knownTotal == null ? null : valuation.knownTotal - valuation.totals.houses)}`), el("span", `房屋重建 ${money(valuation.totals.houses)}`));
+
+      // Single O(N) pass for counts & market unclaimed totals
+      const countsByCat = { all: valuation.houses.length, cash: 0, inventory: 0, equipped: 0, other: 0, market: 0, houses: valuation.houses.length, abilities: 0, shrines: 0 };
+      let unclaimedKnown = 0, unclaimedItems = 0;
+      for (const l of valuation.lines) {
+        countsByCat[l.category] = (countsByCat[l.category] || 0) + 1;
+        if (l.category !== "houses") countsByCat.all++;
+        if (l.category === "market" && (l.location === "待领取金币" || l.location === "待领取物品")) {
+          unclaimedItems++;
+          if (l.subtotal > 0) unclaimedKnown += l.subtotal;
+        }
+      }
+
+      // Skip rebuilding Overview Hero / DNA / Holdings DOM if fingerprint, rules, names & sprite did not change!
+      const nextOverviewSig = `${snapshot.fingerprint}|${snapshot.rulesId}|${ snapshot.schema }|${namesKey}|${base}`;
+      if (nextOverviewSig !== overviewSignature) {
+        overviewSignature = nextOverviewSig;
+        const total = el("strong", null, "asset-total");
+        const groups = money(valuation.knownTotal).split(",");
+        groups.forEach((group, index) => {
+          if (index) {
+            const separator = el("span", ",", "asset-total-separator");
+            const unit = { 1: "k", 2: "m", 3: "b" }[groups.length - index];
+            if (unit) separator.dataset.unit = unit;
+            total.append(separator);
+          }
+          total.append(document.createTextNode(group));
+        });
+        if (groups.length > 1) total.classList.add("asset-total-marked");
+        const totalHeading = el("h3", valuation.complete ? "总资产" : "已估值合计");
+        total.title = snapshot.schema >= 4 ? "游戏原生市场价格估值，包含房屋、技能和公会共享神龛的重建价值" : "游戏原生市场价格估值，包含房屋重建价值；该记录未采集技能和神龛";
+        summary.replaceChildren(totalHeading, total);
+
+        const cashShare = valuation.knownTotal > 0 && valuation.totals.cash != null ? `${(valuation.totals.cash / valuation.knownTotal * 100).toFixed(1)}%` : "—";
+        const cashLabel = el("span", null, "asset-metric-label");
+        cashLabel.append(app.itemUI.identity({ itemHrid: core.coin }, base, "金币余额"));
+        cashSummary.replaceChildren(cashLabel, el("strong", money(valuation.totals.cash)), el("p", `${valuation.complete ? "占总资产" : "占已知价值"} ${cashShare}`, "asset-metric-scope"));
+
+        marketMini.replaceChildren();
+        const marketJump = el("button", `市场挂单 ${money(valuation.totals.market)} →`);
+        marketJump.type = "button";
+        marketJump.onclick = () => { category = "market"; quickLens = unclaimedItems ? "unclaimed" : "all"; page = 0; query.value = ""; showView("details"); render(); filterButtons.market?.focus(); };
+        marketMini.append(marketJump);
+        if (unclaimedItems > 0) {
+          marketMini.append(el("span", unclaimedKnown > 0 ? `待领 ${money(unclaimedKnown)}` : `${unclaimedItems} 项待领`, "asset-unclaimed-badge"));
+        }
+
+        const compositionColors = app.styles.categoryColors;
+        let allocationEnd = 0, liquidSum = 0, sunkSum = 0;
+        const allocationStops = [];
+        dnaTrack.replaceChildren();
+        for (const [id, title] of Object.entries(labels)) {
+          const value = valuation.totals[id], percent = valuation.knownTotal > 0 && value != null ? value / valuation.knownTotal * 100 : null;
+          if (value > 0) {
+            if (sunkIds.has(id)) sunkSum += value; else liquidSum += value;
+          }
+          if (percent > 0) {
+            const start = allocationEnd; allocationEnd = Math.min(100, allocationEnd + percent);
+            allocationStops.push(`${compositionColors[id]} ${start}% ${allocationEnd}%`);
+            const seg = el("div", null, `asset-dna-seg${sunkIds.has(id) ? " asset-dna-seg-sunk" : ""}`);
+            seg.style.width = `${percent}%`; seg.style.backgroundColor = compositionColors[id];
+            seg.title = `${title}：${money(value)} (${percent.toFixed(1)}%)`;
+            dnaTrack.append(seg);
+          }
+          let row = distributionButtons[id];
+          if (!row) {
+            row = el("button", null, "asset-distribution-row"); row.type = "button"; row.dataset.distributionCategory = id;
+            row.onclick = () => { category = id; quickLens = "all"; page = 0; query.value = ""; showView("details"); render(); filterButtons[id]?.focus(); };
+            distributionButtons[id] = row; distributionList.append(row);
+          }
+          const label = el("span", null, "asset-distribution-name");
+          if (id === "cash") label.append(app.itemUI.identity({ itemHrid: core.coin }, base, title)); else label.textContent = title;
+          const amount = el("strong", value == null ? "未采集" : money(value) + (valuation.categoryComplete[id] ? "" : " + 未估值"));
+          const share = el("span", percent == null ? "—" : `${percent.toFixed(1)}%`, "asset-share");
+          const track = el("span", null, "asset-distribution-track"), fill = el("span");
+          track.setAttribute("aria-hidden", "true"); fill.style.width = `${Math.max(0, Math.min(100, percent || 0))}%`; fill.style.background = compositionColors[id]; track.append(fill);
+          row.dataset.zero = String(value === 0);
+          row.style.setProperty("--category-color", compositionColors[id]);
+          row.replaceChildren(label, amount, share, track);
+          row.title = `查看${title}明细`;
+        }
+
+        const liquidPct = valuation.knownTotal > 0 ? `${(liquidSum / valuation.knownTotal * 100).toFixed(1)}%` : "—";
+        const sunkPct = valuation.knownTotal > 0 ? `${(sunkSum / valuation.knownTotal * 100).toFixed(1)}%` : "—";
+        dnaSummary.replaceChildren(
+          el("span", `● 可支配流通 ${money(core.amount(liquidSum))} (${liquidPct})`, "asset-dna-liquid"),
+          el("span", `▨ 基建沉淀 ${money(core.amount(sunkSum))} (${sunkPct})`, "asset-dna-sunk-label")
+        );
+
+        allocationRing.style.background = allocationStops.length ? `conic-gradient(${allocationStops.join(",")})` : "var(--assets-line)";
+        const collected = Object.values(valuation.totals).filter(value => value != null).length;
+        allocationLabel.replaceChildren(el("strong", `${collected} 类`), el("span", valuation.knownTotal > 0 ? valuation.complete ? "资产构成" : "已知价值构成" : "暂无已知价值"));
+        const largestCategory = valuation.knownTotal > 0 ? Object.keys(labels).filter(id => valuation.totals[id] > 0).sort((a, b) => valuation.totals[b] - valuation.totals[a])[0] : null;
+        largest.replaceChildren(
+          el("span", valuation.complete ? "最大类别" : "已知价值最多"),
+          el("strong", labels[largestCategory] || "—"),
+          el("span", largestCategory ? `${(valuation.totals[largestCategory] / valuation.knownTotal * 100).toFixed(1)}%` : "—", "asset-allocation-percent"),
+          el("small", largestCategory ? money(valuation.totals[largestCategory]) : "暂无已知价值")
+        );
+        if (largestCategory) largest.style.setProperty("--category-color", compositionColors[largestCategory]);
+      }
+
+      if (nextOverviewSig !== holdingsSignature) {
+        const leading = valuation.lines.filter(line => line.category !== "houses" && line.itemHrid !== core.coin && line.subtotal != null && line.subtotal > 0).sort((a, b) => b.subtotal - a.subtotal).slice(0, 5);
+        holdingsBody.replaceChildren(leading.length ? table(leading, base, "asset-holding-table") : el("p", "暂无已估值物品。", "asset-empty"));
+        holdingsSignature = nextOverviewSig;
+      }
+
+      if (!progressionView.hidden) renderProgression(valuation, base, namesKey);
+
       for (const [id, title] of [["all", "全部"], ...Object.entries(labels)]) {
         if (!filterButtons[id]) {
-          const button = el("button"); button.type = "button"; button.dataset.assetCategory = id;
-          button.onclick = () => { category = id; page = 0; render(); }; filterButtons[id] = button; categories.append(button);
+          const btn = el("button"); btn.type = "button"; btn.dataset.assetCategory = id;
+          btn.onclick = () => { category = id; quickLens = "all"; page = 0; render(); };
+          filterButtons[id] = btn; categories.append(btn);
         }
-        if (id === "cash") filterButtons[id].replaceChildren(app.itemUI.identity({ itemHrid: core.coin }, base, title), document.createTextNode(` ${money(valuation.totals[id])}`));
-        else filterButtons[id].textContent = `${title}${id === "all" ? "" : ` ${money(valuation.totals[id])}`}`;
         filterButtons[id].setAttribute("aria-pressed", String(category === id));
       }
-      const sig = JSON.stringify([snapshot.fingerprint, snapshot.rulesId, state.names, category, policy.value, query.value, sort.value, page, base]);
+      for (const [id, btn] of Object.entries(quickButtons)) btn.setAttribute("aria-pressed", String(quickLens === id));
+
+      const sig = `${snapshot.fingerprint}|${snapshot.rulesId}|${namesKey}|${category}|${quickLens}|${query.value}|${sort.value}|${page}|${base}`;
       if (sig === tableSignature) return;
       tableSignature = sig;
-      for (const details of results.querySelectorAll("details[data-room]")) { if (details.open) roomOpen.add(details.dataset.room); else roomOpen.delete(details.dataset.room); }
+
+      for (const [id, title] of [["all", "全部"], ...Object.entries(labels)]) {
+        const badge = el("span", String(countsByCat[id] ?? 0), "asset-cat-count"); badge.setAttribute("aria-hidden", "true");
+        if (id === "cash") filterButtons[id].replaceChildren(app.itemUI.identity({ itemHrid: core.coin }, base, title), badge);
+        else filterButtons[id].replaceChildren(document.createTextNode(title), badge);
+      }
+
+      for (const detailsNode of results.querySelectorAll("details[data-room]")) { if (detailsNode.open) roomOpen.add(detailsNode.dataset.room); else roomOpen.delete(detailsNode.dataset.room); }
       const scroll = results.querySelector(".asset-scroll"), x = scroll?.scrollLeft || 0, y = scroll?.scrollTop || 0;
       const search = query.value.trim().toLowerCase();
       const matches = row => !search || `${state.names?.[row.itemHrid] || row.name} ${row.itemHrid}`.toLowerCase().includes(search);
+      const matchesQuick = row => quickLens === "all"
+        || (quickLens === "sellable" && row.category === "inventory" && config.items?.[row.itemHrid]?.isTradable === true)
+        || (quickLens === "unclaimed" && (row.location === "待领取金币" || row.location === "待领取物品"))
+        || (quickLens === "unpriced" && row.subtotal == null);
+
       results.replaceChildren();
       if (category === "houses") {
         const houses = el("div", null, "asset-houses");
-        for (const house of valuation.houses.filter(h => !search || `${roomLabel(h)} ${h.houseRoomHrid}`.toLowerCase().includes(search) || h.lines.some(matches))) {
-          const details = el("details"); details.dataset.room = house.houseRoomHrid; details.open = roomOpen.has(house.houseRoomHrid);
-          details.append(el("summary", `${roomLabel(house)} · ${house.level ?? "未知"} 级 · ${money(house.known)}${house.complete ? "" : " + 未估值"}`));
-          details.append(el("p", `累计 0 → ${house.level ?? "未知"} 级的全部材料；已消耗材料只计入房屋价值，不再计入库存。`));
-          details.append(table(house.lines, base));
+        const matchedHouses = valuation.houses.filter(h => !search || `${roomLabel(h)} ${h.houseRoomHrid}`.toLowerCase().includes(search) || h.lines.some(matches));
+        const houseSum = matchedHouses.reduce((s, h) => s + (h.known || 0), 0);
+        filterSummary.textContent = `房屋 ${matchedHouses.length} 间 · 重建小计 ${money(core.amount(houseSum))}`;
+        for (const house of matchedHouses) {
+          const detailsNode = el("details"); detailsNode.dataset.room = house.houseRoomHrid; detailsNode.open = roomOpen.has(house.houseRoomHrid);
+          detailsNode.append(el("summary", `${roomLabel(house)} · ${house.level ?? "未知"} 级 · ${money(house.known)}${house.complete ? "" : " + 未估值"}`));
+          detailsNode.append(table(house.lines, base));
           for (const level of house.levels) {
             const detail = el("details"); detail.append(el("summary", `${level.level - 1} → ${level.level} 级材料`));
             detail.append(table(level.materials.filter(row => row.count !== 0).map(row => {
               const priceLine = house.lines.find(line => core.key(line) === core.key(row));
               return { ...priceLine, ...row, subtotal: row.count != null && priceLine?.price != null ? core.amount(row.count * priceLine.price) : null };
-            }), base)); details.append(detail);
+            }), base)); detailsNode.append(detail);
           }
-          houses.append(details);
+          houses.append(detailsNode);
         }
         results.append(houses.children.length ? houses : el("p", "没有符合条件的已建造房屋。", "asset-empty")); pager.hidden = true;
       } else {
-        const lines = valuation.lines.filter(row => (category === "all" || row.category === category) && matches(row));
+        const lines = valuation.lines.filter(row => (category === "all" || row.category === category) && matches(row) && matchesQuick(row));
+        const filteredKnown = lines.reduce((s, r) => s + (r.subtotal || 0), 0);
+        const filteredUnpriced = lines.filter(r => r.subtotal == null).length;
+        filterSummary.textContent = `筛选 ${lines.length} 项 · 小计 ${money(core.amount(filteredKnown))}${filteredUnpriced ? ` · ${filteredUnpriced} 项未估值` : ""}`;
         lines.sort((a, b) => sort.value === "name" ? (state.names?.[a.itemHrid] || a.name).localeCompare(state.names?.[b.itemHrid] || b.name, "zh") : sort.value === "missing" && (a.subtotal == null) !== (b.subtotal == null) ? (a.subtotal == null ? -1 : 1) : (b.subtotal ?? -1) - (a.subtotal ?? -1));
         const pages = Math.max(1, Math.ceil(lines.length / 100)); page = Math.min(page, pages - 1);
         results.append(lines.length ? table(lines.slice(page * 100, (page + 1) * 100), base) : el("p", "没有符合条件的资产。", "asset-empty"));
@@ -1746,7 +3737,13 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
       }
       const nextScroll = results.querySelector(".asset-scroll"); if (nextScroll) { nextScroll.scrollLeft = x; nextScroll.scrollTop = y; }
     }
-    query.oninput = policy.onchange = sort.onchange = () => { page = 0; render(); };
+
+    samplingControls.onsubmit = event => {
+      event.preventDefault();
+      try { onSamplingChange(Number(samplingInput.value)); render(); }
+      catch (cause) { samplingStatus.textContent = `周期未保存：${cause.message}；原设置继续生效。`; }
+    };
+    query.oninput = sort.onchange = () => { page = 0; render(); };
     prev.onclick = () => { page = Math.max(0, page - 1); render(); }; next.onclick = () => { page++; render(); };
     refresh.onclick = async () => { refresh.disabled = true; try { await onRefresh(); } catch (e) { warning.textContent = e.message; } finally { refresh.disabled = false; } };
     exportButton.onclick = async () => {
@@ -1759,18 +3756,26 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
     };
     file.onchange = async () => {
       importData = null; apply.hidden = true; const selected = file.files[0]; if (!selected) return;
+      file.disabled = true;
       try {
-        if (selected.size > 25 * 1024 * 1024) throw new Error("请选择不超过 25 MB 的资产备份");
+        if (selected.size > 512 * 1024 * 1024) throw new Error("请选择不超过 512 MB 的资产备份");
+        importStatus.textContent = "正在校验备份，完成前不会写入数据…";
         const data = JSON.parse(await selected.text()), preview = await onImport(data, false);
         importData = data; apply.hidden = false; importStatus.textContent = `${preview.server} · 角色 ${preview.characterId} · ${preview.count} 条快照。合并会去重，并保留较新的当前记录。`;
       } catch (e) { importStatus.textContent = `无法读取备份：${e.message}`; }
+      finally { file.disabled = false; }
     };
     apply.onclick = async () => {
       if (!importData) return; apply.disabled = true;
       try { const result = await onImport(importData, true); importStatus.textContent = `已合并 ${result.count} 条快照；重复记录不会增加。`; importData = null; apply.hidden = true; file.value = ""; }
       catch (e) { importStatus.textContent = `导入失败，未写入数据：${e.message}`; } finally { apply.disabled = false; }
     };
-    return { element, render, update(value) { state = value; if (!element.hidden) render(); }, destroy() { stopped = true; historyView.destroy(); } };
+    return {
+      element,
+      render,
+      update(value) { state = value; if (!element.hidden) render(); },
+      destroy() { stopped = true; historyView.destroy(); }
+    };
   }
   app.assetUI = Object.freeze({ create });
 })(globalThis);
@@ -1779,102 +3784,148 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
 // ---- source/runtime/application.js ----
 (function initAssetsApplication(root) {
   "use strict";
-  const app = root.MWILayuAssetsPlugin, { core, store } = root.MWILayuAssets;
+  const app = root.MWILayuAssetsPlugin, { core, store, sampling } = root.MWILayuAssets;
   function create() {
     let db = null, stopped = false, pending = null, scheduled = 0, currentScope = null;
-    let snapshot = null, config = null, savedAt = null, error = "", live = false, configText = null, normalizedRules = null;
+    let snapshot = null, config = null, savedAt = null, error = "", live = false, configText = null, preparedRules = null, lastStateKey = "";
     let signature = "", nativeHost = null, syncPending = false;
     let historyData = null, historyError = "", historyRevision = 0, historyAt = 0, historyPending = null, historyDirty = true;
+    let samplingMinutes = sampling.read();
     const ownerId = root.crypto.randomUUID();
     const server = `${/^test\./.test(root.location.hostname) ? "api-test" : "api"}.${root.location.hostname.includes("milkywayidlecn") ? "milkywayidlecn" : "milkywayidle"}.com`;
     let storageUsage = null, usageAt = 0;
-    const names = {}; let namesPending = false, nextNamesAt = 0;
+    const names = {}; let namesRevision = 0, namesPending = false, nextNamesAt = 0;
     const native = root.MWILayuAssets.nativePrices.create({ decompress: app.wageLZ.decompressFromUTF16, onChange: schedule });
-    const view = app.assetUI.create({ onRefresh: refresh, onExport: exportBackup, onImport: importBackup });
+    const view = app.assetUI.create({ onRefresh: refresh, onExport: exportBackup, onImport: importBackup, onSamplingChange: changeSampling });
     const element = view.element;
+
     function render() {
       if (stopped) return;
-      const signatureNext = JSON.stringify([snapshot, config, savedAt, error, live, names, storageUsage, historyRevision, historyError]);
+      const signatureNext = [
+        snapshot?.id || "", snapshot?.fingerprint || "", snapshot?.rulesId || "",
+        savedAt ?? "", error, live, namesRevision,
+        storageUsage?.usage ?? "", storageUsage?.quota ?? "",
+        historyRevision, historyError, samplingMinutes
+      ].join("|");
       if (signatureNext === signature) return;
       signature = signatureNext;
-      view.update({ snapshot, config, savedAt, error, live, names, storageUsage, historyData, historyError });
+      view.update({ snapshot, config, savedAt, error, live, names, namesRevision, storageUsage, historyData, historyRevision, historyError, samplingMinutes, loadHistoryEntry });
     }
+
     const ready = store.open().then(value => {
       if (stopped) { value.close(); return null; } db = value; return value;
     }).catch(cause => { error = `资产保存不可用：${cause.message}。请检查浏览器存储权限并刷新。`; render(); return null; });
+
     async function loadHistory(force = false) {
-      if (stopped || !db || !currentScope || element.hidden || historyPending || !force && (!historyDirty || Date.now() - historyAt < 60000)) return;
+      if (historyPending) { if (force) { await historyPending; return loadHistory(true); } return historyPending; }
+      if (stopped || !db || !currentScope || element.hidden || !force && (!historyDirty || Date.now() - historyAt < 60000)) return;
       const scope = currentScope; historyAt = Date.now(); historyDirty = false;
-      historyPending = store.readHistory(db, scope).then(result => {
+      const showProgress = result => {
+        if (!stopped && currentScope === scope) { historyData = result; historyError = ""; historyRevision++; render(); }
+      };
+      historyPending = store.readHistory(db, scope, { summaries: true, cancelled: () => stopped || currentScope !== scope,
+        onProgress: showProgress }).then(result => {
         if (!stopped && currentScope === scope) { historyData = result; historyError = ""; historyRevision++; render(); }
       }).catch(cause => {
-        if (!stopped && currentScope === scope) { historyError = `历史记录读取失败：${cause.message}，请重新采集后重试。`; historyDirty = true; render(); }
+        if (!stopped && currentScope === scope && cause.name !== "AbortError") { historyError = `历史记录读取失败：${cause.message}，请重新采集后重试。`; historyDirty = true; render(); }
       }).finally(() => { historyPending = null; if (!stopped && currentScope !== scope) loadHistory(true); });
       return historyPending;
     }
-    async function loadSaved() {
-      historyDirty = true;
+
+    async function loadHistoryEntry(id) {
+      if (!db || !currentScope || stopped) throw new Error("当前角色不可用");
+      const scope = currentScope, entry = await store.readSnapshot(db, scope, id);
+      if (stopped || currentScope !== scope) throw new Error("角色已切换，请重新选择记录");
+      return entry;
+    }
+
+    async function loadSaved(withHistory = true) {
       if (syncPending || !db || !currentScope || stopped) return;
       syncPending = true;
       const scope = currentScope;
       try {
         const result = await store.readLatest(db, scope);
         if (!stopped && currentScope === scope && result && (!snapshot || result.observedAt >= snapshot.observedAt)) {
-          snapshot = result.snapshot; config = result.config; savedAt = result.observedAt; render();
+          if (snapshot?.id !== result.snapshot.id) { live = false; lastStateKey = ""; }
+          snapshot = result.snapshot; config = result.config; savedAt = result.snapshot.observedAt; render();
         }
       } catch (cause) { error = `资产同步失败：${cause.message}`; render(); }
-      finally { syncPending = false; loadHistory(); }
+      finally { syncPending = false; if (withHistory) loadHistory(); }
     }
-    const connection = store.connect(loadSaved);
-    function readRules() {
+
+    const connection = store.connect(() => { historyDirty = true; loadSaved(); });
+
+    async function readRules() {
       const raw = root.localStorage.getItem("initClientData") || "";
-      if (raw !== configText || !normalizedRules) {
+      if (raw !== configText || !preparedRules) {
         if (!raw) throw new Error("尚未收到游戏物品与房屋配置");
         const parsed = JSON.parse(raw.trimStart().startsWith("{") ? raw : app.wageLZ.decompressFromUTF16(raw) || raw);
-        normalizedRules = core.rules(parsed); configText = raw;
+        const fixedPrices = Object.fromEntries(Object.keys(parsed.itemDetailMap || {}).filter(hrid => /^\/items\/trainee_[a-z0-9_]+_charm$/.test(hrid)).map(hrid => [hrid, 250000]));
+        const cleanRules = core.rules({ ...parsed, fixedPrices });
+        preparedRules = { id: await core.digest(cleanRules), data: cleanRules };
+        configText = raw;
       }
-      return normalizedRules;
+      return preparedRules;
     }
+
     function resolveNames() {
       if (!snapshot || !config || namesPending || Date.now() < nextNamesAt) return;
       const missing = core.references(snapshot, config).map(row => row.itemHrid).filter(hrid => !names[hrid]);
       if (!missing.length) return;
       namesPending = true; nextNamesAt = Date.now() + 30000;
       app.gameBridge.itemNames([...new Set(missing)].slice(0, 1000)).then(found => {
-        if (!stopped) { Object.assign(names, found); render(); }
+        if (!stopped && found && Object.keys(found).length) { Object.assign(names, found); namesRevision++; render(); }
       }).catch(() => {}).finally(() => { namesPending = false; });
     }
-    async function capture() {
-      if (stopped || pending) return pending;
+
+    async function capture(force = false) {
+      if (stopped) return;
+      if (pending) { if (!force) return pending; await pending; return capture(true); }
+      samplingMinutes = sampling.read();
       pending = (async () => {
         try {
           const response = await app.gameBridge.request({ action: "asset-state" });
           if (stopped) return;
           if (!response.accepted || !response.assetState) {
-            // Never show another character's records when the current owner is unknown.
-            currentScope = null; snapshot = null; config = null; savedAt = null; live = false; historyData = null; historyRevision++; historyError = ""; historyAt = 0; historyDirty = true;
+            currentScope = null; snapshot = null; config = null; savedAt = null; live = false; lastStateKey = "";
+            historyData = null; historyRevision++; historyError = ""; historyAt = 0; historyDirty = true;
             error = "尚未读取到当前角色，请进入游戏后重试。"; render(); return;
           }
           const state = response.assetState, nextScope = core.scope({ server, characterId: state.characterId });
-          if (!currentScope || core.canonical(currentScope) !== core.canonical(nextScope)) {
-            currentScope = nextScope; snapshot = null; config = null; savedAt = null; historyData = null; historyRevision++; historyError = ""; historyAt = 0; historyDirty = true;
+          if (!currentScope || currentScope.server !== nextScope.server || currentScope.characterId !== nextScope.characterId) {
+            currentScope = nextScope; snapshot = null; config = null; savedAt = null; live = false; lastStateKey = ""; error = "";
+            historyData = null; historyRevision++; historyError = ""; historyAt = 0; historyDirty = true;
+            render();
           }
-          live = true;
           await ready;
           if (stopped) return;
-          if (db && !await store.lease(db, ownerId, currentScope)) { await loadSaved(); resolveNames(); return; }
+          if (!snapshot && db) await loadSaved(false);
+          if (db && !force && !await store.lease(db, ownerId, currentScope)) { await loadSaved(); resolveNames(); return; }
           native.readGameCache();
-          const nextConfig = readRules(), quotes = {}, nativeMarket = native.state();
+          if (stopped) return;
+          const nextRules = await readRules(), nextConfig = nextRules.data, quotes = {}, nativeMarket = native.state();
+          if (stopped) return;
+          if (!nativeMarket.observedAt && snapshot?.nativeMarket?.observedAt) {
+            live = false; lastStateKey = "";
+            error = nativeMarket.error ? `游戏原生价格更新失败：${nativeMarket.error}，显示上次记录。` : "正在更新游戏原生价格，先显示上次记录。";
+            render(); resolveNames(); loadHistory(); return;
+          }
+          const dueToSave = Boolean(db && nativeMarket.observedAt && (!savedAt || Date.now() - savedAt >= samplingMinutes * 60000));
+          const nextStateKey = JSON.stringify([currentScope, state.items, state.rooms, state.listings, state.abilities, state.shrines, nativeMarket.version, nativeMarket.observedAt, nativeMarket.error, nextRules.id, Boolean(db)]);
+          if (!force && live && snapshot && nextStateKey === lastStateKey && !dueToSave) {
+            resolveNames(); loadHistory(); return;
+          }
           for (const row of core.references(state, nextConfig)) {
             quotes[core.key(row)] = { ask: null, bid: null, at: null, source: "", stale: false, native: native.quote(row) };
           }
-          const prepared = await store.prepare({ schema: 2, ...currentScope, ...state, quotes, nativeMarket }, nextConfig);
+          const prepared = await store.prepare({ schema: 4, ...currentScope, ...state, quotes, nativeMarket }, nextConfig, nextRules);
           if (stopped) return;
-          snapshot = prepared.record; config = prepared.config.data;
-          error = db ? (nativeMarket.error ? `游戏原生价格更新失败：${nativeMarket.error}，保留已验证价格。` : "") : "资产当前仅在内存中，保存不可用；请检查存储权限并刷新。";
-          if (db) {
-            const result = await store.savePrepared(db, prepared);
-            if (result.latest) savedAt = snapshot.observedAt;
+          snapshot = prepared.record; config = prepared.config.data; live = true; lastStateKey = nextStateKey;
+          error = db ? (nativeMarket.error ? `游戏原生价格更新失败：${nativeMarket.error}，保留已验证价格。` : !nativeMarket.observedAt ? "正在读取游戏原生价格，缺价资产暂不估值。" : "") : "资产当前仅在内存中，保存不可用；请检查存储权限并刷新。";
+          render();
+          if (db && nativeMarket.observedAt) {
+            const result = await store.savePrepared(db, prepared, false, { intervalMs: samplingMinutes * 60000, force });
+            savedAt = result.savedAt ?? null;
             if (result.saved) { historyDirty = true; connection.announce(); }
             if (root.navigator?.storage?.estimate && Date.now() - usageAt > 60000) {
               usageAt = Date.now();
@@ -1883,17 +3934,26 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
           }
           render(); resolveNames(); loadHistory();
         } catch (cause) {
-          live = false; error = `资产采集或保存失败：${cause.message}。请点击重新采集；已有保存记录不会被删除。`;
+          live = false; lastStateKey = "";
+          error = `资产采集或保存失败：${cause.message}。请点击重新采集；已有保存记录不会被删除。`;
           await loadSaved(); render();
         }
       })().finally(() => { pending = null; });
       return pending;
     }
+
     function schedule() {
       if (stopped || scheduled) return;
+      if (element.hidden && savedAt && Date.now() - savedAt < samplingMinutes * 60000) return;
       scheduled = root.setTimeout(() => { scheduled = 0; capture(); }, 300);
     }
-    async function refresh() { await native.refresh(); await capture(); await loadHistory(true); }
+    function changeSampling(minutes) {
+      samplingMinutes = sampling.save(minutes); render(); schedule();
+    }
+    function syncSampling(event) {
+      if (event.key === sampling.key || event.key === null) { samplingMinutes = sampling.read(); render(); schedule(); }
+    }
+    async function refresh() { await native.refresh(); await capture(true); await loadHistory(true); }
     async function exportBackup() {
       await ready;
       if (!db || !currentScope) throw new Error("暂无可导出的已保存角色数据");
@@ -1905,16 +3965,18 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
       if (!apply) { const result = await store.validateImport(data); return { ...result.owner, count: result.prepared.length }; }
       const result = await store.importData(db, data); connection.announce(); await loadSaved(); await loadHistory(true); return result;
     }
-    const panel = { element, hideNative() { element.hidden = true; }, openNative() { element.hidden = false; view.render(); capture(); loadHistory(true); },
+
+    const panel = { element, resumeNative() { element.hidden = false; }, hideNative() { element.hidden = true; }, openNative() { element.hidden = false; view.render(); capture(); loadHistory(); },
       mountNative(host) { nativeHost = host; element.hidden = true; host.append(element); },
       isNativeMounted() { return element.isConnected && element.parentElement === nativeHost; },
       restoreOverlay() { nativeHost = null; element.hidden = true; root.document.body.append(element); }, disableFallback() {}, enableFallback() {}, open() {} };
-    const sidebar = app.sidebarIntegration.createController({ panel, i18n: { language: "zh", t: () => "资产" },
+    const sidebar = app.sidebarIntegration.createController({ panel, i18n: { language: "zh", t: () => "资产助手" },
       owner: "mwi-assets", tabMarker: "mwiAssetsTab", displayKey: "mwiAssetsPreviousDisplay",
       isOwnedTab: node => node?.dataset?.mwiAssetsTab === "true" && !node.id,
       isOwnedPanel: node => node?.id === "mwi-assets-panel" });
     sidebar.start();
     root.document.addEventListener("mwi-assets:observe:v1", schedule);
+    root.addEventListener("storage", syncSampling);
     const interval = root.setInterval(capture, 5000);
     const priceInterval = root.setInterval(() => native.refresh().finally(schedule), 60000);
     native.refresh().finally(schedule);
@@ -1922,6 +3984,7 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
     return { schedule, capture, destroy() {
       stopped = true; root.clearTimeout(scheduled); root.clearInterval(interval); root.clearInterval(priceInterval);
       root.document.removeEventListener("mwi-assets:observe:v1", schedule);
+      root.removeEventListener("storage", syncSampling);
       native.destroy(); connection.close(); sidebar.destroy(); view.destroy(); element.remove();
       Promise.allSettled([pending, historyPending]).finally(async () => {
         if (db) { try { if (currentScope) await store.lease(db, ownerId, currentScope, Date.now(), true); } finally { db.close(); } }
@@ -1938,6 +4001,24 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
   "use strict";
   const userscriptPage = typeof unsafeWindow === "undefined" ? globalThis : unsafeWindow;
   const pageWindow = userscriptPage.wrappedJSObject || userscriptPage;
+  function mixedCombatSlots(rows, category) {
+    const result = { food: Array(3).fill(null), drinks: Array(3).fill(null) };
+    const pending = [];
+    for (const item of rows) {
+      const id = typeof item === "string" ? item : (item?.itemHrid ?? item?.hrid);
+      const field = category(id);
+      if (!field) continue;
+      const slots = result[field];
+      const index = item?.slotIndex;
+      if (Number.isInteger(index) && index >= 0 && index < 3) slots[index] = id;
+      else pending.push({ slots, id });
+    }
+    for (const { slots, id } of pending) {
+      const index = slots.indexOf(null);
+      if (index >= 0) slots[index] = id;
+    }
+    return result;
+  }
   function plannerCharacterName(character) {
     return (
       [
@@ -2219,9 +4300,10 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
   function readCombatSlots(abilityAt, food, drinks, abilityRules, supplyRules, preset = false) {
     const setup = {},
       triggerMap = {};
+    const hasRuleMap = (map) => Boolean(map && typeof map === "object" && !Array.isArray(map));
     const saveRules = (id, map) => {
       const rules = gameEntry(map, id);
-      if (preset || Array.isArray(rules)) triggerMap[id] = copyGameTriggers(rules);
+      if (preset || hasRuleMap(map) || Array.isArray(rules)) triggerMap[id] = copyGameTriggers(rules);
     };
     if (abilityAt) {
       setup.abilities = Array.from({ length: 5 }, (_, i) => {
@@ -2245,7 +4327,9 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
         return id;
       });
     }
-    if (setup.abilities || setup.food || setup.drinks) return { ...setup, triggerMap };
+    if (setup.abilities || setup.food || setup.drinks) {
+      return preset || abilityRules || supplyRules || Object.keys(triggerMap).length ? { ...setup, triggerMap } : setup;
+    }
   }
 
   function readNativeLoadoutPanel(characterId) {
@@ -2272,109 +4356,103 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
 
   function extractGameLoadouts(source, items, abilities) {
     if (!source || typeof source !== "object") return undefined;
-    const combatAction = "/action_types/combat";
-    const levels = new Map((abilities || []).map((row) => [row.abilityHrid, row.level]));
-    const knownSlots = new Set([
-      "head",
-      "body",
-      "legs",
-      "feet",
-      "hands",
-      "weapon",
-      "off_hand",
-      "pouch",
-      "back",
-      "neck",
-      "earrings",
-      "ring",
-      "charm",
-      "trinket"
-    ]);
+    const ca = "/action_types/combat";
+    const lv = new Map((abilities || []).map((r) => [r.abilityHrid, r.level]));
+    const ks = new Set(
+      "head,body,legs,feet,hands,weapon,off_hand,pouch,back,neck,earrings,ring,charm,trinket".split(",")
+    );
     const best = new Map();
-    for (const { itemHrid, itemLocationHrid, enhancementLevel, count } of items) {
-      if (!(count > 0) || String(itemLocationHrid).includes("market")) continue;
-      best.set(itemHrid, Math.max(best.get(itemHrid) || 0, enhancementLevel || 0));
+    for (const { itemHrid: h, itemLocationHrid: l, enhancementLevel: e, count: c } of items) {
+      if (c > 0 && !String(l).includes("market")) best.set(h, Math.max(best.get(h) || 0, e || 0));
     }
+    const ord = (e) => {
+      const v = e?.ordinal ?? e?.sortIndex ?? e?.order ?? e?.displayOrder;
+      const s = typeof v === "string" ? v.trim() : v;
+      if (s == null || s === "" || typeof s === "boolean") return;
+      const n = +s;
+      return Number.isFinite(n) ? n : String(s);
+    };
     const picked = [];
-    let recognized = false;
-    const rows = gameEntries(source);
-    for (const [key, entry] of rows) {
-      const id = Number(entry?.id ?? key);
-      const name = typeof entry?.name === "string" ? entry.name.trim().slice(0, 80) : "";
-      if (!Number.isSafeInteger(id) || id <= 0 || !name || !entry.wearableMap || typeof entry.wearableMap !== "object")
+    let rec = false;
+    const rr = gameEntries(source),
+      doc = pageWindow.document || document,
+      da = "data-loadout-id";
+    const dm = !rr.some(([, e]) => ord(e) !== undefined) && doc?.querySelectorAll ? new Map() : null;
+    if (dm)
+      for (const el of doc.querySelectorAll("[" + da + "]")) {
+        const i = +(el.getAttribute?.(da) ?? el.dataset?.loadoutId);
+        if (i > 0 && !dm.has(i)) dm.set(i, dm.size);
+      }
+    const rows = rr.sort(([ak, a], [bk, b]) => {
+      const ai = +(a?.id ?? ak),
+        bi = +(b?.id ?? bk);
+      const dp = dm?.size ? (dm.get(ai) ?? 1e9) - (dm.get(bi) ?? 1e9) : 0;
+      if (dp) return dp;
+      const ao = ord(a) ?? 0,
+        bo = ord(b) ?? 0;
+      return ao !== bo ? (Number.isFinite(ao - bo) ? ao - bo : ao < bo ? -1 : 1) : ai - bi;
+    });
+    for (const [k, e] of rows) {
+      const id = +(e?.id ?? k),
+        name = typeof e?.name === "string" ? e.name.trim().slice(0, 80) : "";
+      if (!Number.isSafeInteger(id) || id <= 0 || !name || !e.wearableMap || typeof e.wearableMap !== "object")
         continue;
-      recognized = true;
-      if (entry.actionTypeHrid !== combatAction) continue;
-      const equipment = {};
-      let twoHanded = false;
-      for (const [location, reference] of gameEntries(entry.wearableMap)) {
-        const item = parseGameWearable(reference);
-        if (!item || !isGameItemHrid(item.itemHrid)) continue;
-        const slotName = String(location || item.locationHrid || "")
+      rec = true;
+      if (e.actionTypeHrid !== ca) continue;
+      const eq = {};
+      let th = false;
+      for (const [loc, ref] of gameEntries(e.wearableMap)) {
+        const it = parseGameWearable(ref);
+        if (!it || !isGameItemHrid(it.itemHrid)) continue;
+        const sn = String(loc || it.locationHrid || "")
           .split("/")
           .pop();
-        const slot = slotName === "main_hand" || slotName === "two_hand" ? "weapon" : slotName;
-        if (!knownSlots.has(slot) || (slot === "weapon" && twoHanded)) continue;
-        const level = entry.useExactEnhancement
-          ? item.enhancementLevel
-          : (best.get(item.itemHrid) ?? item.enhancementLevel);
-        equipment[slot] = { itemHrid: item.itemHrid, enhancementLevel: Math.max(0, Math.min(20, Math.floor(level))) };
-        if (slotName === "two_hand") twoHanded = true;
+        const sl = sn === "main_hand" || sn === "two_hand" ? "weapon" : sn;
+        if (!ks.has(sl) || (sl === "weapon" && th)) continue;
+        const el = e.useExactEnhancement ? it.enhancementLevel : (best.get(it.itemHrid) ?? it.enhancementLevel);
+        eq[sl] = { itemHrid: it.itemHrid, enhancementLevel: Math.max(0, Math.min(20, Math.floor(el))) };
+        if (sn === "two_hand") th = true;
       }
-      if (twoHanded) delete equipment.off_hand;
-      const abilityAt =
-        entry.abilityMap &&
+      if (th) delete eq.off_hand;
+      const abAt =
+        e.abilityMap &&
         ((i) => {
-          const abilityHrid = gameEntry(entry.abilityMap, i);
-          return { abilityHrid, level: Math.max(1, levels.get(abilityHrid) || 1) };
+          const h = gameEntry(e.abilityMap, i);
+          return { abilityHrid: h, level: Math.max(1, lv.get(h) || 1) };
         });
       const setup = readCombatSlots(
-        abilityAt,
-        entry.foodItemHrids,
-        entry.drinkItemHrids,
-        entry.abilityCombatTriggersMap,
-        entry.consumableCombatTriggersMap,
+        abAt,
+        e.foodItemHrids,
+        e.drinkItemHrids,
+        e.abilityCombatTriggersMap,
+        e.consumableCombatTriggersMap,
         true
       );
-      const preset = { id, name, actionTypeHrid: combatAction, equipment, ...setup };
-      if (
-        Object.keys(equipment).length ||
-        [preset.abilities, preset.food, preset.drinks].some((list) => list?.some(Boolean))
-      )
+      const o = ord(e),
+        n = typeof o === "number" ? o : o !== undefined || dm?.size ? picked.length : undefined;
+      const preset = {
+        id,
+        name,
+        ...(Number.isFinite(n) ? { ordinal: n } : {}),
+        actionTypeHrid: ca,
+        equipment: eq,
+        ...setup
+      };
+      if (Object.keys(eq).length || [preset.abilities, preset.food, preset.drinks].some((l) => l?.some(Boolean)))
         picked.push(preset);
       if (picked.length === 100) break;
     }
-    return recognized || !rows.length ? picked : undefined;
+    return rec || !rows.length ? picked : undefined;
   }
 
   function extractLabyrinthProfile(state, character, items, abilities) {
-    const MONSTER_TAILS = [
-      "cyclops",
-      "dryad",
-      "frost_sniper",
-      "giant_mantis",
-      "giant_scorpion",
-      "mimic",
-      "pyre_hunter",
-      "salamander",
-      "shadow_archer",
-      "siren"
-    ];
-    const ALLOWED_SLOTS = new Set([
-      "head",
-      "body",
-      "legs",
-      "feet",
-      "hands",
-      "weapon",
-      "off_hand",
-      "pouch",
-      "back",
-      "neck",
-      "earrings",
-      "ring",
-      "charm"
-    ]);
+    const MONSTER_TAILS =
+      "cyclops,dryad,frost_sniper,giant_mantis,giant_scorpion,mimic,pyre_hunter,salamander,shadow_archer,siren".split(
+        ","
+      );
+    const ALLOWED_SLOTS = new Set(
+      "head,body,legs,feet,hands,weapon,off_hand,pouch,back,neck,earrings,ring,charm".split(",")
+    );
     const num = (v) => {
       if (typeof v === "number" && Number.isFinite(v)) return v;
       if (typeof v === "string" && /^[+-]?\d+(?:\.\d+)?$/.test(v.trim())) return Number(v.trim());
@@ -2434,19 +4512,29 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
     );
     const hasSettingCrates = Boolean(
       setting &&
-      (Object.prototype.hasOwnProperty.call(setting, "labyrinthCoffeeCrateHrid") ||
-        Object.prototype.hasOwnProperty.call(setting, "labyrinthFoodCrateHrid"))
+      (Object.hasOwn(setting, "labyrinthCoffeeCrateHrid") || Object.hasOwn(setting, "labyrinthFoodCrateHrid"))
+    );
+    const hasLabCrates = Boolean(
+      lab && (Object.hasOwn(lab, "coffeeCrateItemHrid") || Object.hasOwn(lab, "foodCrateItemHrid"))
     );
     let coffeeCrate = "";
     let foodCrate = "";
+    let cratesDetected = false;
     if (!runActive && hasSettingCrates) {
       coffeeCrate = String(setting.labyrinthCoffeeCrateHrid || "");
       foodCrate = String(setting.labyrinthFoodCrateHrid || "");
+      cratesDetected = true;
       detected = true;
-    } else if (lab) {
+    } else if (hasLabCrates) {
       coffeeCrate = String(lab.coffeeCrateItemHrid || "");
       foodCrate = String(lab.foodCrateItemHrid || "");
+      cratesDetected = true;
       if (coffeeCrate || foodCrate) detected = true;
+    } else if (hasSettingCrates) {
+      coffeeCrate = String(setting.labyrinthCoffeeCrateHrid || "");
+      foodCrate = String(setting.labyrinthFoodCrateHrid || "");
+      cratesDetected = true;
+      detected = true;
     }
     const crates = { coffee: coffeeCrate, food: foodCrate };
 
@@ -2484,6 +4572,7 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
     const loadoutDict = state?.characterLoadoutDict ?? state?.characterLoadoutMap ?? null;
     const globalTriggerDict = state?.abilityCombatTriggersDict ?? state?.abilityCombatTriggersMap ?? null;
     const loadouts = {};
+    const assignedLoadoutIds = new Set();
     const skipThresholds = {};
 
     if (setting) {
@@ -2491,7 +4580,7 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
         const monsterHrid = "/monsters/" + tail;
         const suffix = toPascal(tail);
         const skipKey = "labyrinthSkip" + suffix;
-        if (Object.prototype.hasOwnProperty.call(setting, skipKey)) {
+        if (Object.hasOwn(setting, skipKey)) {
           const sk = num(setting[skipKey]);
           if (sk !== null) {
             skipThresholds[monsterHrid] = Math.floor(sk);
@@ -2500,12 +4589,14 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
         }
         const loadoutKey = "labyrinthLoadout" + suffix;
         const loadoutId = Number(setting[loadoutKey] || 0);
-        if (!(loadoutId > 0) || !loadoutDict) continue;
-        const rawLoadout = lookupLoadout(loadoutDict, loadoutId);
-        if (!rawLoadout || (rawLoadout.actionTypeHrid !== "/action_types/combat" && rawLoadout.actionTypeHrid !== "")) {
+        if (!(loadoutId > 0)) continue;
+        const rawLoadout = loadoutDict ? lookupLoadout(loadoutDict, loadoutId) : null;
+        if (rawLoadout && rawLoadout.actionTypeHrid !== "/action_types/combat" && rawLoadout.actionTypeHrid !== "") {
           continue;
         }
+        assignedLoadoutIds.add(Math.floor(loadoutId));
         detected = true;
+        if (!rawLoadout) continue;
         const equipment = {};
         for (const [locKey, rawRef] of gameEntries(rawLoadout.wearableMap, true)) {
           const parsed = parseGameWearable(rawRef);
@@ -2541,7 +4632,7 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
           }
           for (const ab of abList) {
             if (!ab.abilityHrid) continue;
-            if (!Object.prototype.hasOwnProperty.call(triggerMap, ab.abilityHrid)) {
+            if (!Object.hasOwn(triggerMap, ab.abilityHrid)) {
               triggerMap[ab.abilityHrid] = [];
             }
           }
@@ -2555,6 +4646,7 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
           }
         }
         loadouts[monsterHrid] = {
+          loadoutId: Math.floor(loadoutId),
           name: String(rawLoadout.name || ""),
           equipment,
           abilities: abList,
@@ -2568,7 +4660,9 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
       source: "game-live",
       upgrades,
       crates,
+      ...(cratesDetected ? { cratesDetected: true } : {}),
       loadouts,
+      ...(assignedLoadoutIds.size > 0 ? { assignedLoadoutCount: Math.min(10, assignedLoadoutIds.size) } : {}),
       skipThresholds
     };
   }
@@ -2872,62 +4966,57 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
     };
   }
 
+  function isCombatStockItem(item, id = item?.hrid) {
+    return Boolean(
+      item?.consumableDetail?.usableInActionTypeMap?.["/action_types/combat"] ||
+      (item?.categoryHrid === "/item_categories/scroll" &&
+        /^\/items\/seal_of_(?:combat_drop|attack_speed|cast_speed|damage|critical_rate|wisdom|rare_find)$/.test(id))
+    );
+  }
+
   function capturePlannerCharacterMinimized(lang, itemKinds, forSync, game = findMwiGameState(lang)) {
     const { items, ...full } = capturePlannerCharacter(lang, game);
     const itemDetailMap =
       game.state.initClientData?.itemDetailMap ||
+      game.state.clientData?.itemDetailMap ||
       game.state.itemDetailMap ||
       pageWindow.mwiHelper?.initClientData?.itemDetailMap ||
       pageWindow.mwi?.initClientData?.itemDetailMap ||
-      null;
-    const detailFor = (id) => gameEntry(itemDetailMap, id);
+      game.state.itemDetailDict;
+    const hasItemCatalog = Boolean(itemDetailMap || game.state.itemDetailDict || itemKinds);
     const consumableStock = Object.create(null);
     const dedup = new Map();
     let strippedCount = 0;
-    for (const row of items) {
-      if (!row || !row.itemHrid || !Number.isSafeInteger(row.count) || row.count <= 0) {
+    for (const { itemHrid, itemLocationHrid, count, enhancementLevel } of items) {
+      if (!itemHrid || !Number.isSafeInteger(count) || count <= 0 || String(itemLocationHrid).includes("market")) {
         strippedCount++;
         continue;
       }
-      if (String(row.itemLocationHrid || "").includes("market")) {
-        strippedCount++;
+      const meta = gameEntry(itemDetailMap, itemHrid) ?? gameEntry(game.state.itemDetailDict, itemHrid);
+      const kind = itemKinds?.[itemHrid];
+      if (meta ? isCombatStockItem(meta, itemHrid) : kind === "consumable") {
+        const total = (consumableStock[itemHrid] || 0) + count;
+        if (Number.isSafeInteger(total)) consumableStock[itemHrid] = total;
         continue;
       }
-      const meta = detailFor(row.itemHrid);
+      const worn = /^\/item_locations\/(?!inventory$|market$)[a-z_]+$/.test(itemLocationHrid || "");
       if (
-        meta?.consumableDetail ||
-        meta?.categoryHrid === "/item_categories/scroll" ||
-        (!meta && itemKinds?.[row.itemHrid] === "consumable")
+        !(meta
+          ? meta.equipmentDetail || meta.categoryHrid === "/item_categories/equipment"
+          : kind === "equipment" || (!hasItemCatalog && (worn || Number(enhancementLevel) > 0)))
       ) {
-        const total = (consumableStock[row.itemHrid] || 0) + row.count;
-        if (Number.isSafeInteger(total)) consumableStock[row.itemHrid] = total;
-        continue;
-      }
-      const gearMeta = meta ?? gameEntry(game.state.itemDetailDict, row.itemHrid);
-      const isEquipment = gearMeta
-        ? gearMeta.equipmentDetail || gearMeta.categoryHrid === "/item_categories/equipment"
-        : itemKinds?.[row.itemHrid] === "equipment";
-      if (!isEquipment) {
         strippedCount++;
         continue;
       }
-      const enh = Math.max(0, Math.floor(Number(row.enhancementLevel || 0)));
-      const key = row.itemHrid + "@" + enh;
+      const enh = Math.max(0, Math.floor(Number(enhancementLevel || 0)));
+      const key = itemHrid + "@" + enh;
       const prev = dedup.get(key);
-      const loc = /^\/item_locations\/[a-z_]+$/.test(row.itemLocationHrid)
-        ? row.itemLocationHrid
-        : "/item_locations/inventory";
+      const loc = /^\/item_locations\/[a-z_]+$/.test(itemLocationHrid) ? itemLocationHrid : "/item_locations/inventory";
       if (prev) {
-        prev.count += Math.floor(row.count);
+        prev.count += count;
         if (loc !== "/item_locations/inventory") prev.itemLocationHrid = loc;
       } else {
-        dedup.set(key, {
-          stackKey: "eq:" + key,
-          itemHrid: row.itemHrid,
-          itemLocationHrid: loc,
-          count: Math.floor(row.count),
-          enhancementLevel: enh
-        });
+        dedup.set(key, { stackKey: "eq:" + key, itemHrid, itemLocationHrid: loc, count, enhancementLevel: enh });
       }
     }
     const accountProof = forSync && computeOwnerProof(game.host, game.state, game.character, true);
@@ -2976,7 +5065,8 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
   function plannerCurrentParty(game, info = plannerPartyInfo(game)) {
     const id = Number(info?.party?.id);
     const ownerId = Number(game.character.id);
-    const slots = gameEntries(info?.partySlotMap).map(([, slot]) => slot);
+    const slotEntries = gameEntries(info?.partySlotMap);
+    const slots = slotEntries.map(([, slot]) => slot);
     if (
       !Number.isSafeInteger(id) ||
       id <= 0 ||
@@ -2985,7 +5075,7 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
       return { id: 0, members: [] };
     }
     const members = new Map();
-    for (const slot of slots) {
+    for (const [slotKey, slot] of slotEntries) {
       const characterId = Number(slot?.characterID ?? slot?.characterId);
       if (!Number.isSafeInteger(characterId) || characterId <= 0 || characterId === ownerId) continue;
       const peer = gameEntry(info.sharableCharacterMap, characterId);
@@ -2993,11 +5083,26 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
       members.set(characterId, {
         characterId,
         name,
-        slotId: Number(slot.id) || 0,
+        slotId: Number(slot.id ?? slot.slotId ?? slot.slotID ?? slotKey) || 0,
         loadoutId: Number(slot.characterLoadoutID ?? slot.characterLoadoutId) || 0
       });
     }
-    return { id, members: [...members.values()].slice(0, 4) };
+    const rawAction = [
+      info?.party?.actionHrid,
+      info?.party?.actionHRID,
+      info?.party?.combatActionHrid,
+      info?.actionHrid
+    ].find((v) => typeof v === "string" && /^\/actions\/combat\/[a-z0-9_]+$/.test(v));
+    const actionHrid = rawAction || undefined;
+    const rawTierCandidate = info?.party?.difficultyTier ?? info?.party?.tier ?? info?.difficultyTier;
+    const rawTier = rawTierCandidate == null || rawTierCandidate === "" ? NaN : Number(rawTierCandidate);
+    const difficultyTier = Number.isInteger(rawTier) && rawTier >= 0 && rawTier <= 5 ? rawTier : undefined;
+    return {
+      id,
+      members: [...members.values()].slice(0, 4),
+      ...(actionHrid && { actionHrid }),
+      ...(difficultyTier != null && { difficultyTier })
+    };
   }
 
   // The popups for party and guild-trial loadouts use the same reply slot.
@@ -3051,32 +5156,83 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
         .filter((a) => Number.isInteger(a?.level) && a.level > 0)
         .map((a) => [Number(a.slotNumber), { abilityHrid: a.abilityHrid, level: a.level }])
     );
-    const food = [],
-      drinks = [];
-    for (const item of Array.isArray(raw.combatConsumables) ? raw.combatConsumables : []) {
-      if (
-        (isLoadout && item?.count === 0) ||
-        !isGameItemHrid(item?.itemHrid) ||
-        (itemKinds && itemKinds[item.itemHrid] !== "consumable")
-      )
-        continue;
-      const detail = gameEntry(game.state.itemDetailDict ?? game.state.itemDetailMap, item.itemHrid);
-      if (detail?.consumableDetail && !detail.consumableDetail.usableInActionTypeMap?.["/action_types/combat"])
-        continue;
-      const field = supplyFields ? supplyFields[item.itemHrid] : detail?.categoryHrid?.split("/").pop();
-      const slots = field === "food" ? food : field === "drinks" || field === "drink" ? drinks : null;
-      if (!slots) continue;
-      if (item.slotIndex != null && Number.isInteger(item.slotIndex) && item.slotIndex >= 0 && item.slotIndex < 3)
-        slots[item.slotIndex] = item.itemHrid;
-      else slots.push(item.itemHrid);
+    const detailMap =
+      game.state.itemDetailDict ??
+      game.state.itemDetailMap ??
+      game.state.initClientData?.itemDetailMap ??
+      pageWindow.mwiHelper?.initClientData?.itemDetailMap ??
+      pageWindow.mwi?.initClientData?.itemDetailMap;
+    const combatAction = "/action_types/combat";
+    const supplyCategory = (id) => {
+      if (!isGameItemHrid(id)) return null;
+      const detail = gameEntry(detailMap, id);
+      if (itemKinds && itemKinds[id] !== "consumable" && (Object.hasOwn(itemKinds, id) || !detail?.consumableDetail))
+        return null;
+      if (detail?.consumableDetail && !detail.consumableDetail.usableInActionTypeMap?.[combatAction]) return null;
+      const field = supplyFields?.[id] || detail?.categoryHrid?.split("/").pop();
+      return field === "food" ? "food" : field === "drinks" || field === "drink" ? "drinks" : null;
+    };
+    const readTypedSlots = (rows, expected) =>
+      Array.from({ length: 3 }, (_, i) => {
+        const row = gameEntry(rows, i);
+        const id = typeof row === "string" ? row : row?.itemHrid;
+        return supplyCategory(id) === expected ? id : null;
+      });
+    const actionSlot = (map, dict) => {
+      const src = map ?? dict;
+      return src && typeof src === "object" ? gameEntry(src, combatAction) : null;
+    };
+    const rawFood = [
+      raw.foodItemHrids,
+      raw.combatConsumables?.foodItemHrids,
+      raw.foodHrids,
+      actionSlot(raw.actionTypeFoodSlotsMap, raw.actionTypeFoodSlotsDict),
+      Array.isArray(raw.food) ? raw.food : raw.food?.[combatAction]
+    ].find(Array.isArray);
+    const rawDrinks = [
+      raw.drinkItemHrids,
+      raw.combatConsumables?.drinkItemHrids,
+      raw.drinkHrids,
+      actionSlot(raw.actionTypeDrinkSlotsMap, raw.actionTypeDrinkSlotsDict),
+      Array.isArray(raw.drinks) ? raw.drinks : raw.drinks?.[combatAction]
+    ].find(Array.isArray);
+    let food = rawFood ? readTypedSlots(rawFood, "food") : null;
+    let drinks = rawDrinks ? readTypedSlots(rawDrinks, "drinks") : null;
+    if (Array.isArray(raw.combatConsumables)) {
+      const mixed = mixedCombatSlots(raw.combatConsumables, supplyCategory);
+      if (!food || (!food.some(Boolean) && mixed.food.some(Boolean))) food = mixed.food;
+      if (!drinks || (!drinks.some(Boolean) && mixed.drinks.some(Boolean))) drinks = mixed.drinks;
     }
-    const combatRules = !isLoadout || raw.actionTypeHrid === "/action_types/combat";
+    const generalLoadout = isLoadout && raw.actionTypeHrid !== combatAction;
+    if (generalLoadout) {
+      if (food && !food.some(Boolean)) food = null;
+      if (drinks && !drinks.some(Boolean)) drinks = null;
+    }
+    const combatRules = !generalLoadout;
+    const isCombatLoadout = isLoadout && raw.actionTypeHrid === combatAction;
+    const hasNullMap = (keys) =>
+      combatRules && keys.some((k) => Object.prototype.hasOwnProperty.call(raw, k) && raw[k] === null);
+    const abilityRules =
+      (combatRules &&
+        (raw.abilityCombatTriggersMap ??
+          raw.abilityCombatTriggersDict ??
+          raw.combatAbilities?.abilityCombatTriggersMap ??
+          raw.triggerMap)) ||
+      (hasNullMap(["abilityCombatTriggersMap", "abilityCombatTriggersDict"]) ? {} : false);
+    const supplyRules =
+      (combatRules &&
+        (raw.consumableCombatTriggersMap ??
+          raw.consumableCombatTriggersDict ??
+          raw.combatConsumables?.consumableCombatTriggersMap ??
+          raw.triggerMap)) ||
+      (hasNullMap(["consumableCombatTriggersMap", "consumableCombatTriggersDict"]) ? {} : false);
     const setup = readCombatSlots(
       Array.isArray(raw.equippedAbilities) && ((i) => bySlot.get(i)),
-      Array.isArray(raw.combatConsumables) && food,
-      Array.isArray(raw.combatConsumables) && drinks,
-      combatRules && raw.abilityCombatTriggersMap,
-      combatRules && raw.consumableCombatTriggersMap
+      food,
+      drinks,
+      abilityRules,
+      supplyRules,
+      isCombatLoadout
     );
     if (isLoadout) {
       if (!raw.hasLoadout || !["/action_types/combat", ""].includes(raw.actionTypeHrid)) return null;
@@ -3121,6 +5277,101 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
     return { ...meta, player };
   }
 
+  function findMwiAccountState(host = location.hostname) {
+    const cleanHost = String(host || location.hostname || "")
+      .toLowerCase()
+      .replace(/^www\./, "");
+    const root = (pageWindow.document || document).getElementById("root");
+    const start =
+      root && Object.keys(root).find((k) => k.startsWith("__reactContainer") || k.startsWith("__reactFiber"));
+    const queue = start ? [root[start]] : [];
+    const seen = new Set();
+    let user = null;
+    let characters = null;
+    const pickUser = (obj) => {
+      const u = obj?.user;
+      if (
+        u &&
+        typeof u === "object" &&
+        Number.isSafeInteger(Number(u.id)) &&
+        Number(u.id) > 0 &&
+        typeof u.createdAt === "string" &&
+        u.createdAt.trim()
+      )
+        return u;
+      return null;
+    };
+    const pickChars = (obj) => {
+      for (const key of ["characters", "characterList", "accountCharacters"]) {
+        const list = obj?.[key];
+        if (!Array.isArray(list) || !list.length) continue;
+        const valid = list.filter(
+          (c) => c && typeof c === "object" && Number.isSafeInteger(Number(c.id)) && Number(c.id) > 0
+        );
+        if (valid.length) return valid;
+      }
+      return null;
+    };
+    while (queue.length && seen.size < 2500 && (!user || !characters)) {
+      const f = queue.pop();
+      if (!f || seen.has(f)) continue;
+      seen.add(f);
+      for (const bag of [f.stateNode?.state, f.stateNode?.props, f.memoizedProps, f.memoizedState]) {
+        if (!bag || typeof bag !== "object") continue;
+        if (!user) user = pickUser(bag);
+        if (!characters) characters = pickChars(bag);
+        if (bag.memoizedState && typeof bag.memoizedState === "object") {
+          if (!user) user = pickUser(bag.memoizedState);
+          if (!characters) characters = pickChars(bag.memoizedState);
+        }
+      }
+      queue.push(f.child, f.sibling, f.current, f.stateNode?.current);
+    }
+    return user ? { host: cleanHost, user, characters } : null;
+  }
+
+  // Observe /characterSelect (or /v1/characters) to bind all characters on the same account.
+  async function plannerCharacterSelectProofs(host = location.hostname, fetchCharacters = globalThis.fetch) {
+    const account = findMwiAccountState(host);
+    if (!account?.user?.createdAt) return null;
+    const userId = Number(account.user.id);
+    let chars = Array.isArray(account.characters) ? account.characters : [];
+    if (!chars.length && fetchCharacters) {
+      const test = account.host.startsWith("test.");
+      const domain = account.host.replace(/^test\./, "");
+      const response = await fetchCharacters("https://" + (test ? "api-test." : "api.") + domain + "/v1/characters", {
+        credentials: "include"
+      });
+      if (response.ok) {
+        const body = await response.json();
+        if (Array.isArray(body?.characters)) chars = body.characters;
+      }
+    }
+    const valid = chars
+      .filter((c) => {
+        const id = Number(c?.id);
+        const uid = c?.userID ?? c?.userId;
+        return Number.isSafeInteger(id) && id > 0 && (!uid || Number(uid) === userId);
+      })
+      .slice(0, 4);
+    if (!valid.length) return null;
+    const state = { user: account.user };
+    const accountProof = computeOwnerProof(account.host, state, { id: Number(valid[0].id), userID: userId }, true);
+    if (!accountProof) return null;
+    const proofs = Object.fromEntries(
+      valid
+        .map((c) => [Number(c.id), computeOwnerProof(account.host, state, { id: Number(c.id), userID: userId })])
+        .filter(([, proof]) => Boolean(proof))
+    );
+    if (!Object.keys(proofs).length) return null;
+    return {
+      accountProof,
+      proofs,
+      env: account.host.startsWith("test.") ? "test" : "live",
+      characterIds: Object.keys(proofs).map(Number)
+    };
+  }
+
   // Only the game's own character-selection endpoint is used for legacy account verification.
   async function plannerSiblingProofs(game, fetchCharacters = globalThis.fetch) {
     if (!fetchCharacters || !game.state.user?.createdAt) return {};
@@ -3140,6 +5391,332 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
     );
   }
 
+  const PLANNER_COMBAT_ACTION_RE = /^\/actions\/combat\/[a-z0-9_]+$/;
+  const PLANNER_COMBAT_SLOTS = new Set([
+    "head",
+    "body",
+    "legs",
+    "feet",
+    "hands",
+    "weapon",
+    "off_hand",
+    "pouch",
+    "back",
+    "neck",
+    "earrings",
+    "ring",
+    "charm",
+    "trinket"
+  ]);
+  const PLANNER_COMBAT_SKILLS = new Set(["stamina", "intelligence", "attack", "melee", "defense", "ranged", "magic"]);
+
+  function plannerNormalizeTier(raw) {
+    if (raw == null || raw === "") return null;
+    const n = Number(raw);
+    return Number.isInteger(n) && n >= 0 && n <= 5 ? n : null;
+  }
+
+  function plannerExtractBattleUnits(players) {
+    const list = Array.isArray(players) ? players : gameEntries(players).map(([, v]) => v);
+    const out = [];
+    for (const unit of list) {
+      if (!unit || typeof unit !== "object") continue;
+      const cid = Number(unit.character?.id ?? unit.characterId ?? unit.characterID ?? unit.id);
+      const name = plannerCharacterName(unit.character || unit);
+      if (!(Number.isSafeInteger(cid) && cid > 0) && !name) continue;
+      const maxHp = Math.floor(Number(unit.maxHitpoints ?? unit.combatDetails?.maxHitpoints));
+      const maxMp = Math.floor(Number(unit.maxManapoints ?? unit.combatDetails?.maxManapoints));
+      const combatLevel = Math.floor(Number(unit.combatDetails?.combatStats?.combatLevel ?? unit.combatLevel));
+      const rawAbilities = Array.isArray(unit.combatAbilities) ? unit.combatAbilities : unit.abilities;
+      const abilities = Array.isArray(rawAbilities)
+        ? rawAbilities
+            .map((a) => {
+              const hrid = typeof a === "string" ? a : a?.abilityHrid;
+              if (typeof hrid !== "string" || !hrid.startsWith("/abilities/")) return null;
+              const lv = Math.floor(Number(a?.level));
+              return Number.isFinite(lv) && lv > 0 ? { abilityHrid: hrid, level: lv } : { abilityHrid: hrid };
+            })
+            .filter(Boolean)
+            .slice(0, 5)
+        : [];
+      out.push({
+        ...(Number.isSafeInteger(cid) && cid > 0 ? { characterId: cid } : {}),
+        ...(name ? { name } : {}),
+        ...(Number.isFinite(maxHp) && maxHp > 0 ? { maxHitpoints: maxHp } : {}),
+        ...(Number.isFinite(maxMp) && maxMp > 0 ? { maxManapoints: maxMp } : {}),
+        ...(Number.isFinite(combatLevel) && combatLevel > 0 ? { combatLevel } : {}),
+        ...(abilities.length ? { abilities } : {})
+      });
+    }
+    return out;
+  }
+
+  function plannerActiveCombatAction(game, recentActions) {
+    const sources = [
+      game?.state?.characterActions,
+      recentActions,
+      game?.state?.currentActions,
+      game?.state?.currentAction ? [game.state.currentAction] : null
+    ];
+    for (const src of sources) {
+      const rows = Array.isArray(src) ? src : gameEntries(src).map(([, v]) => v);
+      const active = rows.find((row) => row && typeof row === "object" && row.isDone !== true);
+      if (!active) continue;
+      const actionHrid = typeof active.actionHrid === "string" ? active.actionHrid : "";
+      if (!PLANNER_COMBAT_ACTION_RE.test(actionHrid)) return null;
+      const difficultyTier = plannerNormalizeTier(active.difficultyTier ?? active.tier);
+      const partyId = Number(active.partyId ?? active.partyID ?? 0);
+      return {
+        actionHrid,
+        difficultyTier,
+        partyId: Number.isSafeInteger(partyId) && partyId > 0 ? partyId : 0
+      };
+    }
+    return null;
+  }
+
+  // Only returns a result when the player has genuinely started combat (never idle or draft party lobby).
+  function plannerActiveCombat(game, { battleEvent = null, recentActions = null, partyInfo = undefined } = {}) {
+    if (!game?.character?.id) return null;
+    const ownerId = Number(game.character.id);
+    const ownerName = plannerCharacterName(game.character);
+    const info = partyInfo !== undefined ? partyInfo : plannerPartyInfo(game);
+    const party = info ? plannerCurrentParty(game, info) : { id: 0, members: [] };
+    const activeAction = plannerActiveCombatAction(game, recentActions);
+    const isBattleMsg = battleEvent?.type === "new_battle";
+    const battleAction = isBattleMsg
+      ? [battleEvent?.actionHrid, battleEvent?.combatActionHrid, battleEvent?.zoneHrid].find(
+          (v) => typeof v === "string" && PLANNER_COMBAT_ACTION_RE.test(v)
+        )
+      : undefined;
+    const battleMatchesAction = !activeAction || !battleAction || battleAction === activeAction.actionHrid;
+    const battleUnits = isBattleMsg && battleMatchesAction ? plannerExtractBattleUnits(battleEvent.players) : [];
+    const ownerInBattle =
+      isBattleMsg &&
+      battleMatchesAction &&
+      (!battleUnits.length ||
+        battleUnits.some((u) => (u.characterId && u.characterId === ownerId) || (ownerName && u.name === ownerName)));
+    if (!activeAction && !ownerInBattle) return null;
+
+    const partyStatus = String(info?.party?.status || info?.party?.partyStatus || "").toLowerCase();
+    const partyInCombat = Boolean(
+      party.id > 0 &&
+      (activeAction?.partyId === party.id ||
+        (activeAction &&
+          !activeAction.partyId &&
+          party.actionHrid &&
+          party.actionHrid === activeAction.actionHrid &&
+          (battleUnits.length > 1 || info?.party?.isInCombat === true || partyStatus.includes("combat"))) ||
+        (ownerInBattle &&
+          (battleUnits.length > 1 || info?.party?.isInCombat === true || partyStatus.includes("combat"))))
+    );
+
+    const actionHrid = activeAction?.actionHrid || battleAction || (partyInCombat ? party.actionHrid : "");
+    if (!PLANNER_COMBAT_ACTION_RE.test(actionHrid || "")) return null;
+
+    const difficultyTier =
+      activeAction?.difficultyTier ??
+      (battleMatchesAction ? plannerNormalizeTier(battleEvent?.difficultyTier ?? battleEvent?.tier) : null) ??
+      (partyInCombat ? plannerNormalizeTier(party.difficultyTier) : null) ??
+      0;
+
+    return {
+      roomType: partyInCombat || battleUnits.length > 1 ? "party" : "solo",
+      partyId: partyInCombat ? party.id : activeAction?.partyId || 0,
+      actionHrid,
+      difficultyTier,
+      trigger: ownerInBattle ? "new_battle" : "active_action",
+      battleUnits
+    };
+  }
+
+  function plannerExtractWornEquipmentFromSnapshot(snap) {
+    const eq = {};
+    let twoHand = false;
+    for (const row of Array.isArray(snap?.items) ? snap.items : []) {
+      const loc = String(row?.itemLocationHrid || "");
+      if (!loc.startsWith("/item_locations/") || loc === "/item_locations/inventory" || loc.includes("market"))
+        continue;
+      const rawSlot = loc.slice("/item_locations/".length);
+      const slot = rawSlot === "main_hand" || rawSlot === "two_hand" ? "weapon" : rawSlot;
+      if (!PLANNER_COMBAT_SLOTS.has(slot)) continue;
+      if (!isGameItemHrid(row.itemHrid) || !(Number(row.count) > 0)) continue;
+      if (rawSlot === "two_hand") twoHand = true;
+      eq[slot] = {
+        itemHrid: row.itemHrid,
+        enhancementLevel: Math.max(0, Math.min(20, Math.floor(Number(row.enhancementLevel) || 0)))
+      };
+    }
+    if (twoHand) delete eq.off_hand;
+    return eq;
+  }
+
+  function plannerCanonicalObject(obj) {
+    if (!obj || typeof obj !== "object" || Array.isArray(obj)) return obj;
+    const out = {};
+    for (const key of Object.keys(obj).sort()) out[key] = plannerCanonicalObject(obj[key]);
+    return out;
+  }
+
+  function plannerCombatRoomRecord(game, snap, partyRecord, activeCombat, now = Date.now()) {
+    if (!snap || !activeCombat || !PLANNER_COMBAT_ACTION_RE.test(activeCombat.actionHrid || "")) return null;
+    const env = /test[.-]/.test(String(snap.server || game?.host || "")) ? "test" : "live";
+    const characterId = Number(snap.characterId);
+    if (!Number.isSafeInteger(characterId) || characterId <= 0) return null;
+    const ownerKey = env + ":" + characterId;
+
+    const levels = {};
+    for (const row of Array.isArray(snap.skills) ? snap.skills : []) {
+      const sk = String(row?.id || "")
+        .split("/")
+        .pop();
+      const lv = Math.floor(Number(row?.level));
+      if (PLANNER_COMBAT_SKILLS.has(sk) && Number.isFinite(lv) && lv > 0) levels[sk] = lv;
+    }
+    if (!Object.keys(levels).length) return null;
+
+    const abilityLevels = {};
+    for (const row of Array.isArray(snap.abilities) ? snap.abilities : []) {
+      const lv = Math.floor(Number(row?.level));
+      if (typeof row?.abilityHrid === "string" && row.abilityHrid.startsWith("/abilities/") && lv > 0) {
+        abilityLevels[row.abilityHrid] = lv;
+      }
+    }
+    const houseRooms = {};
+    for (const row of Array.isArray(snap.rooms) ? snap.rooms : []) {
+      const lv = Math.floor(Number(row?.level));
+      if (typeof row?.houseRoomHrid === "string" && row.houseRoomHrid.startsWith("/house_rooms/") && lv >= 0) {
+        houseRooms[row.houseRoomHrid] = lv;
+      }
+    }
+    const guildBuffs = {};
+    for (const row of Array.isArray(snap.shrines) ? snap.shrines : []) {
+      const lv = Math.floor(Number(row?.level));
+      if (typeof row?.guildBuffHrid === "string" && row.guildBuffHrid.endsWith("_combat") && lv >= 0) {
+        guildBuffs[row.guildBuffHrid] = lv;
+      }
+    }
+    const achievements =
+      snap.achievements && typeof snap.achievements === "object"
+        ? Object.fromEntries(
+            Object.entries(snap.achievements).filter(([k, v]) => k.startsWith("/achievements/") && v === true)
+          )
+        : {};
+
+    const equipment = plannerExtractWornEquipmentFromSnapshot(snap);
+    const currentCombat = snap.currentCombat && typeof snap.currentCombat === "object" ? snap.currentCombat : {};
+
+    const membersById = new Map();
+    if (activeCombat.roomType === "party") {
+      const partyMembers =
+        partyRecord?.ownerKey === ownerKey &&
+        (!activeCombat.partyId || partyRecord.id === activeCombat.partyId) &&
+        Array.isArray(partyRecord.members)
+          ? partyRecord.members
+          : [];
+      for (const row of partyMembers) {
+        const cid = Number(row?.characterId);
+        if (!Number.isSafeInteger(cid) || cid <= 0 || cid === characterId) continue;
+        membersById.set(cid, {
+          characterId: cid,
+          name: String(row.name || "")
+            .trim()
+            .slice(0, 64),
+          loadoutId: Number(row.loadoutId) || 0,
+          expectsSelectedLoadout: Number(row.loadoutId) > 0,
+          ...(row.loadoutStatus ? { loadoutStatus: row.loadoutStatus } : {}),
+          observed: {
+            hasProfile: Boolean(row.profile?.player),
+            hasLoadout: Boolean(row.loadout?.preset),
+            inBattle: false
+          },
+          ...(row.profile?.player
+            ? { profile: { observedAt: row.profile.observedAt || now, player: row.profile.player } }
+            : {}),
+          ...(row.loadout?.preset
+            ? {
+                loadout: {
+                  observedAt: row.loadoutViewedAt || row.loadout.observedAt || now,
+                  preset: row.loadout.preset
+                }
+              }
+            : {})
+        });
+      }
+      for (const unit of Array.isArray(activeCombat.battleUnits) ? activeCombat.battleUnits : []) {
+        const cid =
+          Number(unit.characterId) ||
+          [...membersById.values()].find((m) => unit.name && m.name === unit.name)?.characterId ||
+          0;
+        if (!Number.isSafeInteger(cid) || cid <= 0 || cid === characterId) continue;
+        const existing = membersById.get(cid) || {
+          characterId: cid,
+          name: String(unit.name || "")
+            .trim()
+            .slice(0, 64),
+          loadoutId: 0,
+          expectsSelectedLoadout: false,
+          observed: { hasProfile: false, hasLoadout: false, inBattle: true }
+        };
+        existing.name =
+          existing.name ||
+          String(unit.name || "")
+            .trim()
+            .slice(0, 64);
+        existing.observed.inBattle = true;
+        const { characterId: _dropCid, ...safeUnit } = unit;
+        if (Object.keys(safeUnit).length) existing.battleUnit = safeUnit;
+        membersById.set(cid, existing);
+      }
+    }
+    const members = [...membersById.values()].sort((a, b) => a.characterId - b.characterId).slice(0, 4);
+    const roomType =
+      activeCombat.roomType === "party" || members.length > 0 || activeCombat.partyId > 0 ? "party" : "solo";
+
+    const signature = JSON.stringify(
+      plannerCanonicalObject({
+        ownerKey,
+        roomType,
+        actionHrid: activeCombat.actionHrid,
+        difficultyTier: activeCombat.difficultyTier,
+        equipment,
+        currentCombat,
+        levels,
+        members: members.map((m) => ({ characterId: m.characterId, loadoutId: m.loadoutId }))
+      })
+    );
+    const id = "cr_" + mwiSha256Hex(signature).slice(0, 20);
+
+    return {
+      schema: "mwi-combat-room-v1",
+      id,
+      ownerKey,
+      server: snap.server,
+      characterId,
+      characterName: snap.name,
+      roomType,
+      partyId: activeCombat.partyId || 0,
+      actionHrid: activeCombat.actionHrid,
+      difficultyTier: activeCombat.difficultyTier,
+      trigger: activeCombat.trigger,
+      firstSeenAt: now,
+      lastSeenAt: now,
+      battleCount: 1,
+      ...(snap.communityBuffs ? { communityBuffs: snap.communityBuffs } : {}),
+      self: {
+        gameMode: snap.gameMode || "standard",
+        levels,
+        abilityLevels,
+        equipment,
+        currentCombat,
+        houseRooms,
+        guildBuffs,
+        achievements
+      },
+      members
+    };
+  }
+
   // Invite history also contains passive roster observations. Only read confirmed profile views.
   function plannerInviteFragment(game, row, readFragment) {
     const viewed = row.requestedView === true || row.source === "chat" || row.source === "leaderboard";
@@ -3153,20 +5730,37 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
       characterAchievements: p.achievements?.map((a) => ({ ...a, isCompleted: a.completed })),
       wearableItemMap:
         p.equipment && Object.fromEntries(p.equipment.map((i) => [i.slotHrid, { ...i, itemLocationHrid: i.slotHrid }])),
-      characterHouseRoomMap: p.houseRooms && Object.fromEntries(p.houseRooms.map((r) => [r.roomHrid, r.level]))
+      characterHouseRoomMap: p.houseRooms && Object.fromEntries(p.houseRooms.map((r) => [r.roomHrid, r.level])),
+      guildBuffLevelMap: p.guildBuffLevelMap ?? p.guildBuffs ?? row.guildBuffLevelMap,
+      combatConsumables: p.combatConsumables ?? row.combatConsumables,
+      foodItemHrids: p.foodItemHrids ?? row.foodItemHrids,
+      drinkItemHrids: p.drinkItemHrids ?? row.drinkItemHrids,
+      actionTypeFoodSlotsMap: p.actionTypeFoodSlotsMap ?? row.actionTypeFoodSlotsMap,
+      actionTypeDrinkSlotsMap: p.actionTypeDrinkSlotsMap ?? row.actionTypeDrinkSlotsMap,
+      abilityCombatTriggersMap: p.abilityCombatTriggersMap ?? row.abilityCombatTriggersMap,
+      consumableCombatTriggersMap: p.consumableCombatTriggersMap ?? row.consumableCombatTriggersMap,
+      triggerMap: p.triggerMap ?? row.triggerMap
     };
     return readFragment(game, raw, false, observedAt);
   }
 
   async function readPlannerInviteViews(game, idb, readFragment = globalThis.MwiPlannerViewedFragment) {
     const dbName = "mwi-guild-invite-tracker";
-    if (!idb?.databases || !(await idb.databases()).some((db) => db.name === dbName)) return [];
+    if (!idb?.databases) return [];
     const namespace = location.hostname.toLowerCase() + "|character:" + game.character.id;
     return new Promise((resolve) => {
       let db,
+        tx,
         settled = false;
       const latest = new Map();
-      const timer = setTimeout(finish, 8000);
+      const timer = setTimeout(() => {
+        try {
+          tx?.abort();
+        } catch {
+          /* Already completed. */
+        }
+        finish();
+      }, 3000);
       function finish() {
         if (settled) return;
         settled = true;
@@ -3174,39 +5768,49 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
         db?.close();
         resolve([...latest.values()]);
       }
-      const open = idb.open(dbName);
-      open.onupgradeneeded = () => open.transaction.abort();
-      open.onerror = finish;
-      open.onsuccess = () => {
-        db = open.result;
-        if (settled) {
-          db.close();
-          return;
-        }
-        clearTimeout(timer);
+      function readCursor() {
         if (!db.objectStoreNames.contains("profileObservations")) return finish();
-        const tx = db.transaction("profileObservations", "readonly");
+        tx = db.transaction("profileObservations", "readonly");
         tx.oncomplete = tx.onerror = tx.onabort = finish;
         const store = tx.objectStore("profileObservations");
-        if (!store.indexNames.contains("namespace_viewed")) return;
+        if (!store.indexNames.contains("namespace_viewed")) return finish();
         const range = IDBKeyRange.bound([namespace, ""], [namespace, []]);
         const cursor = store.index("namespace_viewed").openCursor(range);
         cursor.onsuccess = () => {
           const entry = cursor.result;
-          if (!entry) return;
+          if (settled || !entry) return;
           try {
             const fragment = plannerInviteFragment(game, entry.value, readFragment);
             if (fragment) {
-              // This index visits stored ISO timestamps in order. Keep fields missing from later partial views.
+              // The index visits ISO timestamps in order. Refresh the insertion order along with the fields.
               fragment.player = { ...latest.get(fragment.characterId)?.player, ...fragment.player };
+              latest.delete(fragment.characterId);
               latest.set(fragment.characterId, fragment);
             }
           } catch {
-            /* Skip one malformed old observation and continue with the next. */
+            /* Skip one malformed old observation. */
           }
           entry.continue();
         };
-      };
+      }
+      Promise.resolve()
+        .then(() => idb.databases())
+        .then((names) => {
+          if (settled || !names.some((entry) => entry.name === dbName)) return finish();
+          const open = idb.open(dbName);
+          open.onupgradeneeded = () => open.transaction.abort();
+          open.onerror = finish;
+          open.onsuccess = () => {
+            db = open.result;
+            if (settled) return db.close();
+            try {
+              readCursor();
+            } catch {
+              finish();
+            }
+          };
+        })
+        .catch(finish);
     });
   }
 
@@ -3215,7 +5819,7 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
     if (readerOptions) return readerOptions;
     const itemKinds = Object.create(null),
       supplyFields = Object.create(null);
-    for (const id of "/items/alchemy_tea /items/apple_gummy /items/apple_yogurt /items/artisan_tea /items/attack_coffee /items/blackberry_cake /items/blackberry_donut /items/blessed_tea /items/blueberry_cake /items/blueberry_donut /items/brewing_tea /items/catalytic_tea /items/channeling_coffee /items/cheesesmithing_tea /items/cooking_tea /items/crafting_tea /items/critical_coffee /items/cupcake /items/defense_coffee /items/donut /items/dragon_fruit_gummy /items/dragon_fruit_yogurt /items/efficiency_tea /items/enhancing_tea /items/foraging_tea /items/gathering_tea /items/gourmet_tea /items/gummy /items/intelligence_coffee /items/lucky_coffee /items/magic_coffee /items/marsberry_cake /items/marsberry_donut /items/melee_coffee /items/milking_tea /items/mooberry_cake /items/mooberry_donut /items/orange_gummy /items/orange_yogurt /items/peach_gummy /items/peach_yogurt /items/plum_gummy /items/plum_yogurt /items/processing_tea /items/ranged_coffee /items/seal_of_action_speed /items/seal_of_attack_speed /items/seal_of_cast_speed /items/seal_of_combat_drop /items/seal_of_critical_rate /items/seal_of_damage /items/seal_of_efficiency /items/seal_of_gathering /items/seal_of_gourmet /items/seal_of_processing /items/seal_of_rare_find /items/seal_of_wisdom /items/spaceberry_cake /items/spaceberry_donut /items/stamina_coffee /items/star_fruit_gummy /items/star_fruit_yogurt /items/strawberry_cake /items/strawberry_donut /items/super_alchemy_tea /items/super_attack_coffee /items/super_brewing_tea /items/super_cheesesmithing_tea /items/super_cooking_tea /items/super_crafting_tea /items/super_defense_coffee /items/super_enhancing_tea /items/super_foraging_tea /items/super_intelligence_coffee /items/super_magic_coffee /items/super_melee_coffee /items/super_milking_tea /items/super_ranged_coffee /items/super_stamina_coffee /items/super_tailoring_tea /items/super_woodcutting_tea /items/swiftness_coffee /items/tailoring_tea /items/ultra_alchemy_tea /items/ultra_attack_coffee /items/ultra_brewing_tea /items/ultra_cheesesmithing_tea /items/ultra_cooking_tea /items/ultra_crafting_tea /items/ultra_defense_coffee /items/ultra_enhancing_tea /items/ultra_foraging_tea /items/ultra_intelligence_coffee /items/ultra_magic_coffee /items/ultra_melee_coffee /items/ultra_milking_tea /items/ultra_ranged_coffee /items/ultra_stamina_coffee /items/ultra_tailoring_tea /items/ultra_woodcutting_tea /items/wisdom_coffee /items/wisdom_tea /items/woodcutting_tea /items/yogurt".split(
+    for (const id of "/items/apple_gummy /items/apple_yogurt /items/attack_coffee /items/blackberry_cake /items/blackberry_donut /items/blueberry_cake /items/blueberry_donut /items/channeling_coffee /items/critical_coffee /items/cupcake /items/defense_coffee /items/donut /items/dragon_fruit_gummy /items/dragon_fruit_yogurt /items/gummy /items/intelligence_coffee /items/lucky_coffee /items/magic_coffee /items/marsberry_cake /items/marsberry_donut /items/melee_coffee /items/mooberry_cake /items/mooberry_donut /items/orange_gummy /items/orange_yogurt /items/peach_gummy /items/peach_yogurt /items/plum_gummy /items/plum_yogurt /items/ranged_coffee /items/seal_of_attack_speed /items/seal_of_cast_speed /items/seal_of_combat_drop /items/seal_of_critical_rate /items/seal_of_damage /items/seal_of_rare_find /items/seal_of_wisdom /items/spaceberry_cake /items/spaceberry_donut /items/stamina_coffee /items/star_fruit_gummy /items/star_fruit_yogurt /items/strawberry_cake /items/strawberry_donut /items/super_attack_coffee /items/super_defense_coffee /items/super_intelligence_coffee /items/super_magic_coffee /items/super_melee_coffee /items/super_ranged_coffee /items/super_stamina_coffee /items/swiftness_coffee /items/ultra_attack_coffee /items/ultra_defense_coffee /items/ultra_intelligence_coffee /items/ultra_magic_coffee /items/ultra_melee_coffee /items/ultra_ranged_coffee /items/ultra_stamina_coffee /items/wisdom_coffee /items/yogurt".split(
       " "
     ))
       itemKinds[id] = "consumable";
@@ -3236,7 +5840,7 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
   }
   globalThis.MwiPlannerViewedFragment = (game, raw, loadout, at) =>
     plannerViewedFragment(game, raw, loadout, at, linkReaderOptions());
-  globalThis.MwiPlannerCaptureForLink = async function () {
+  function captureStableLinkGame() {
     const game = findMwiGameState();
     const chosen = new URLSearchParams(location.search).get("characterId");
     const userId = game.character.userID ?? game.character.userId;
@@ -3249,6 +5853,15 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
     }
     const snapshot = capturePlannerCharacterMinimized(undefined, linkReaderOptions().itemKinds, true, game);
     delete snapshot.consumableStock;
+    return { game, snapshot };
+  }
+  globalThis.MwiPlannerCaptureSnapshotSync = function () {
+    const { snapshot } = captureStableLinkGame();
+    delete snapshot.accountProof;
+    return snapshot;
+  };
+  globalThis.MwiPlannerCaptureForLink = async function () {
+    const { game, snapshot } = captureStableLinkGame();
     let teammate;
     try {
       teammate = captureViewedPlannerTeammate(game);
@@ -3261,7 +5874,12 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
       const current = plannerCurrentParty(game);
       const ownerKey = (game.host.startsWith("test.") ? "test:" : "live:") + game.character.id;
       const members = current.members.map((row) => {
-        const member = { characterId: row.characterId, name: row.name };
+        const member = {
+          characterId: row.characterId,
+          name: row.name,
+          loadoutId: row.loadoutId,
+          expectsSelectedLoadout: row.loadoutId > 0
+        };
         if (teammate?.characterId === row.characterId && (!row.name || row.name === teammate.name)) {
           if (teammate.player) member.profile = teammate;
           if (teammate.preset)
@@ -3272,7 +5890,14 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
         }
         return member;
       });
-      party = { ownerKey, id: current.id, observedAt: Date.now(), members };
+      party = {
+        ownerKey,
+        id: current.id,
+        observedAt: Date.now(),
+        members,
+        actionHrid: current.actionHrid,
+        difficultyTier: current.difficultyTier
+      };
     }
     // The guild reader only returns minimized records belonging to this character.
     try {
