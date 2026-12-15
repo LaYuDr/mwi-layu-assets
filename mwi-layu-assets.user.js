@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         资产助手
 // @namespace    https://www.milkywayidle.com/mwi-layu-assets
-// @version      0.1.15
+// @version      0.1.16
 // @author       柆雨
 // @description  银河奶牛资产助手：按游戏原生市场价格估算资产，记录资产历史与分项变化，支持本地备份。
 // @name:zh-CN   资产助手
@@ -63,7 +63,28 @@ SOFTWARE.
   const api = root.MWILayuAssets = root.MWILayuAssets || {};
   const protocol = "mwi-assets", version = 7;
   const coin = "/items/coin", inventory = "/item_locations/inventory";
-  const validItem = value => /^\/items\/[a-z0-9_]+$/.test(value || "");
+  const validItemRe = /^\/items\/[a-z0-9_]+$/, validLocRe = /^\/item_locations\/[a-z0-9_]+$/, validRoomRe = /^\/house_rooms\/[a-z0-9_]+$/;
+  const validQuoteRe = /^\/items\/[a-z0-9_]+:(?:[0-9]|1[0-9]|20)$/, validAbilityRe = /^\/abilities\/[a-z0-9_]+$/, validShrineRe = /^\/guild_buffs\/[a-z0-9_]+$/;
+  const progressionFields = [["abilities", "abilityHrid", validAbilityRe], ["shrines", "guildBuffHrid", validShrineRe]];
+  const beginnerAbilities = new Set(["poke", "scratch", "smack", "quick_shot", "water_strike", "fireball", "entangle", "minor_heal"]);
+  const encoder = new TextEncoder(), defaultCollator = new Intl.Collator(), zhIntFormat = new Intl.NumberFormat("zh-CN");
+  const itemsIndexCache = new WeakMap();
+  function getItemsIndex(items) {
+    if (!items || typeof items !== "object") return { abilityToItem: new Map(), creditConverters: [] };
+    let cached = itemsIndexCache.get(items);
+    if (!cached) {
+      const abilityToItem = new Map(), creditConverters = [];
+      for (const [itemHrid, detail] of Object.entries(items)) {
+        const abilityHrid = detail?.abilityBookDetail?.abilityHrid;
+        if (abilityHrid && !abilityToItem.has(abilityHrid)) abilityToItem.set(abilityHrid, itemHrid);
+        if (detail?.guildCreditConversions?.length) creditConverters.push([itemHrid, detail]);
+      }
+      cached = { abilityToItem, creditConverters };
+      itemsIndexCache.set(items, cached);
+    }
+    return cached;
+  }
+  const validItem = value => validItemRe.test(value || "");
   const amount = value => typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= Number.MAX_SAFE_INTEGER ? value : null;
   const count = value => Number.isSafeInteger(value) && value >= 0 ? value : null;
   const text = value => typeof value === "string" ? value.slice(0, 200) : "";
@@ -85,9 +106,9 @@ SOFTWARE.
     if (![1, 2, 3, 4].includes(value?.schema) || amount(value.observedAt) == null || value.observedAt > Date.now() + 60000 || !/^[a-f0-9]{64}$/.test(value.rulesId || "")) throw new Error("不支持的资产版本、配置或采集时间");
     const result = { schema: value.schema, ...scope(value), observedAt: value.observedAt, source: "game-state", rulesId: value.rulesId,
       items: rows(value.items, row => ({ ...item(row), stackKey: text(row.stackKey), id: count(row.id),
-        itemLocationHrid: /^\/item_locations\/[a-z0-9_]+$/.test(row.itemLocationHrid || "") ? row.itemLocationHrid : null, count: count(row.count) })),
+        itemLocationHrid: validLocRe.test(row.itemLocationHrid || "") ? row.itemLocationHrid : null, count: count(row.count) })),
       rooms: rows(value.rooms, row => {
-        if (!/^\/house_rooms\/[a-z0-9_]+$/.test(row?.houseRoomHrid || "")) throw new Error("房屋标识无效");
+        if (!validRoomRe.test(row?.houseRoomHrid || "")) throw new Error("房屋标识无效");
         return { houseRoomHrid: row.houseRoomHrid, level: count(row.level) != null && row.level <= 100 ? row.level : null };
       }, 500),
       listings: rows(value.listings, row => {
@@ -98,7 +119,7 @@ SOFTWARE.
           unclaimedCoinCount: amount(row.unclaimedCoinCount), createdTimestamp: text(row.createdTimestamp), updatedAt: text(row.updatedAt) };
       }), quotes: {} };
     for (const [id, quote] of Object.entries(value.quotes || {})) {
-      if (!/^\/items\/[a-z0-9_]+:(?:[0-9]|1[0-9]|20)$/.test(id)) throw new Error("行情标识无效");
+      if (!validQuoteRe.test(id)) throw new Error("行情标识无效");
       result.quotes[id] = { ask: amount(quote.ask), bid: amount(quote.bid), at: amount(quote.at), source: text(quote.source), stale: quote.stale === true };
     }
     if (value.schema >= 2) {
@@ -108,16 +129,20 @@ SOFTWARE.
       for (const id of Object.keys(result.quotes)) result.quotes[id].native = amount(value.quotes[id].native);
     }
     if (Object.keys(result.quotes).length > 30000) throw new Error("行情数量超出限制");
-    result.items?.sort((a, b) => `${a.stackKey}:${key(a)}:${a.itemLocationHrid}`.localeCompare(`${b.stackKey}:${key(b)}:${b.itemLocationHrid}`));
-    result.rooms?.sort((a, b) => a.houseRoomHrid.localeCompare(b.houseRoomHrid));
+    if (result.items && result.items.length > 1) {
+      const keyed = result.items.map(row => [row, `${row.stackKey}:${key(row)}:${row.itemLocationHrid}`]);
+      keyed.sort((a, b) => defaultCollator.compare(a[1], b[1]));
+      result.items = keyed.map(pair => pair[0]);
+    }
+    result.rooms?.sort((a, b) => defaultCollator.compare(a.houseRoomHrid, b.houseRoomHrid));
     result.listings?.sort((a, b) => a.id - b.id);
     if (value.schema >= 4) {
-      for (const [field, hrid, prefix] of [["abilities", "abilityHrid", "abilities"], ["shrines", "guildBuffHrid", "guild_buffs"]]) {
+      for (const [field, hrid, pattern] of progressionFields) {
         result[field] = rows(value[field], row => {
-          if (!new RegExp(`^/${prefix}/[a-z0-9_]+$`).test(row?.[hrid] || "")) throw new Error("技能或神龛标识无效");
+          if (!pattern.test(row?.[hrid] || "")) throw new Error("技能或神龛标识无效");
           return { [hrid]: row[hrid], level: count(row.level) != null && row.level <= 1000 ? row.level : null };
         }, 1000);
-        result[field]?.sort((a, b) => a[hrid].localeCompare(b[hrid]));
+        result[field]?.sort((a, b) => defaultCollator.compare(a[hrid], b[hrid]));
       }
     }
     if (value.schema >= 3) {
@@ -191,14 +216,41 @@ SOFTWARE.
     if (Object.keys(result.items).length > 20000 || Object.keys(result.rooms).length > 500) throw new Error("配置数量超出限制");
     return result;
   }
+  function writeCanonical(value, out) {
+    if (value === null || typeof value !== "object") { out.push(JSON.stringify(value)); return; }
+    if (Array.isArray(value)) {
+      out.push("[");
+      for (let i = 0; i < value.length; i++) {
+        if (i) out.push(",");
+        writeCanonical(value[i], out);
+      }
+      out.push("]");
+      return;
+    }
+    const keys = Object.keys(value).sort();
+    out.push("{");
+    for (let i = 0; i < keys.length; i++) {
+      if (i) out.push(",");
+      const k = keys[i];
+      out.push(JSON.stringify(k), ":");
+      writeCanonical(value[k], out);
+    }
+    out.push("}");
+  }
   function canonical(value) {
-    if (value === null || typeof value !== "object") return JSON.stringify(value);
-    if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
-    return `{${Object.keys(value).sort().map(k => `${JSON.stringify(k)}:${canonical(value[k])}`).join(",")}}`;
+    const out = [];
+    writeCanonical(value, out);
+    return out.join("");
+  }
+  async function digestCanonical(textValue) {
+    const bytes = await root.crypto.subtle.digest("SHA-256", encoder.encode(textValue));
+    const arr = new Uint8Array(bytes);
+    let hex = "";
+    for (let i = 0; i < arr.length; i++) hex += arr[i].toString(16).padStart(2, "0");
+    return hex;
   }
   async function digest(value) {
-    const bytes = await root.crypto.subtle.digest("SHA-256", new TextEncoder().encode(canonical(value)));
-    return [...new Uint8Array(bytes)].map(b => b.toString(16).padStart(2, "0")).join("");
+    return digestCanonical(canonical(value));
   }
   function houseMaterials(room, config) {
     const detail = config.rooms[room.houseRoomHrid], missingLevels = [], levels = [], merged = new Map();
@@ -219,19 +271,18 @@ SOFTWARE.
     for (const row of [...(snapshot.items || []), ...(snapshot.listings || []), ...(snapshot.rooms || []).flatMap(room => houseMaterials(room, config).materials)]) found.set(key(row), item(row));
     for (const row of snapshot.abilities || []) { const book = abilityBooks(row, config); found.set(key(book), item(book)); }
     if (snapshot.shrines?.some(row => row.level !== 0)) {
-      for (const [itemHrid, detail] of Object.entries(config.items)) if (detail.guildCreditConversions?.length) found.set(`${itemHrid}:0`, { itemHrid, enhancementLevel: 0 });
+      for (const [itemHrid] of getItemsIndex(config.items).creditConverters) found.set(`${itemHrid}:0`, { itemHrid, enhancementLevel: 0 });
       for (const shrine of snapshot.shrines) for (const row of shrineMaterials(shrine, config).materials) found.set(key(row), item(row));
     }
     return [...found.values()];
   }
   function abilityBooks(ability, config) {
-    const itemHrid = Object.keys(config.items).find(id => config.items[id].abilityBookDetail?.abilityHrid === ability.abilityHrid)
+    const itemHrid = getItemsIndex(config.items).abilityToItem.get(ability.abilityHrid)
       || ability.abilityHrid.replace("/abilities/", "/items/");
     const book = config.items[itemHrid]?.abilityBookDetail;
     // MWITools uses 50 XP for these beginner books, 500 XP for the rest.
     // Prefer the game's explicit per-book value when available.
-    const beginner = ["poke", "scratch", "smack", "quick_shot", "water_strike", "fireball", "entangle", "minor_heal"];
-    const gain = book ? book.experienceGain : beginner.includes(ability.abilityHrid.split("/").pop()) ? 50 : 500;
+    const gain = book ? book.experienceGain : beginnerAbilities.has(ability.abilityHrid.slice(ability.abilityHrid.lastIndexOf("/") + 1)) ? 50 : 500;
     const xp = config.levelExperienceTable?.[ability.level];
     const books = ability.level > 0 && amount(xp) != null && gain > 0 ? amount(Number((1 + xp / gain).toFixed(1))) : null;
     return { itemHrid, enhancementLevel: 0, count: ability.level === 0 ? 0 : books };
@@ -254,11 +305,11 @@ SOFTWARE.
   function shrinePrices(snapshot, config, policy) {
     const prices = new Map(), token = "/items/guild_token";
     const direct = id => policy === "native" && config.fixedPrices?.[id] != null ? config.fixedPrices[id] : id === coin ? 1 : (policy !== "native" || snapshot.nativeMarket?.version > 0) && snapshot.quotes[`${id}:0`]?.[policy] > 0 ? snapshot.quotes[`${id}:0`][policy] : null;
-    for (const [id, detail] of Object.entries(config.items)) {
+    for (const [id, detail] of getItemsIndex(config.items).creditConverters) {
       if (id === token || detail.isTradable === false && id !== coin && !(policy === "native" && config.fixedPrices?.[id] > 0)) continue;
       const price = direct(id);
       if (price == null) continue;
-      for (const conversion of detail.guildCreditConversions || []) {
+      for (const conversion of detail.guildCreditConversions) {
         if (!(conversion.itemCount > 0 && conversion.creditCount > 0)) continue;
         const cost = amount(price * conversion.itemCount / conversion.creditCount), previous = prices.get(conversion.creditItemHrid);
         if (cost != null && (previous == null || cost < previous)) prices.set(conversion.creditItemHrid, cost);
@@ -278,7 +329,7 @@ SOFTWARE.
     if (!["native", "ask", "bid"].includes(policy)) throw new Error("估值口径无效");
     const lines = [], houses = [], issues = [], totals = { cash: 0, inventory: 0, equipped: 0, other: 0, market: 0, houses: 0 };
     if (snapshot.schema >= 4) Object.assign(totals, { abilities: 0, shrines: 0 });
-    const converted = snapshot.schema >= 4 ? shrinePrices(snapshot, config, policy) : new Map();
+    const converted = snapshot.schema >= 4 && snapshot.shrines?.some(row => row.level !== 0) ? shrinePrices(snapshot, config, policy) : new Map();
     const categoryComplete = Object.fromEntries(Object.keys(totals).map(id => [id, true]));
     const unknownItems = () => { for (const id of ["cash", "inventory", "equipped", "other"]) categoryComplete[id] = false; };
     function value(row, category, location, extra = {}) {
@@ -288,7 +339,7 @@ SOFTWARE.
       const price = fixedPrice ?? (category === "shrines" && converted.has(row.itemHrid) ? converted.get(row.itemHrid) : row.itemHrid === coin ? 1 : definition?.isTradable === false ? null : (policy !== "native" || snapshot.schema >= 2 && snapshot.nativeMarket?.version > 0) && quote?.[policy] > 0 ? quote[policy] : null);
       const subtotal = row.count != null && price != null ? amount(row.count * price) : null;
       const line = { ...row, category, location, name: definition?.name || row.itemHrid, price, subtotal, quote,
-        reason: row.count == null ? "数量未知" : price == null && definition?.isTradable === false && row.itemHrid !== coin ? "不可交易，未估值" : price == null ? "缺少报价" : subtotal == null ? "数值超出安全范围" : fixedPrice != null ? `固定估值：${fixedPrice.toLocaleString("zh-CN")} 金币/个` : "", ...extra };
+        reason: row.count == null ? "数量未知" : price == null && definition?.isTradable === false && row.itemHrid !== coin ? "不可交易，未估值" : price == null ? "缺少报价" : subtotal == null ? "数值超出安全范围" : fixedPrice != null ? `固定估值：${zhIntFormat.format(fixedPrice)} 金币/个` : "", ...extra };
       lines.push(line);
       if (subtotal != null) totals[category] += subtotal;
       else categoryComplete[category] = false;
@@ -355,7 +406,7 @@ SOFTWARE.
     return { policy, lines, houses, totals, categoryComplete, knownTotal: amount(total), unpriced, issues: [...new Set(issues)],
       stale: lines.filter(line => line.itemHrid !== coin && line.quote?.stale).length, complete: !issues.length && !unpriced };
   }
-  api.core = Object.freeze({ protocol, version, coin, inventory, amount, scope, key, normalize, rules, canonical, digest, houseMaterials, references, evaluate });
+  api.core = Object.freeze({ protocol, version, coin, inventory, amount, scope, key, normalize, rules, canonical, digest, digestCanonical, houseMaterials, references, evaluate });
 })(globalThis);
 
 
@@ -366,10 +417,20 @@ SOFTWARE.
   const dayMs = 86400000, offset = 8 * 3600000;
   const categories = Object.freeze({ total: "总资产", cash: "金币", inventory: "库存", equipped: "穿戴装备", other: "其他位置", market: "市场资产", houses: "房屋", abilities: "技能", shrines: "神龛" });
   const dayNumber = at => Math.floor((at + offset) / dayMs);
-  const dayKey = at => new Date(dayNumber(at) * dayMs).toISOString().slice(0, 10);
+  const dayKeyCache = new Map();
+  const dayKey = at => {
+    const num = dayNumber(at);
+    let key = dayKeyCache.get(num);
+    if (key === undefined) {
+      key = new Date(num * dayMs).toISOString().slice(0, 10);
+      if (dayKeyCache.size >= 4096) dayKeyCache.clear();
+      dayKeyCache.set(num, key);
+    }
+    return key;
+  };
   const newer = (a, b) => !b || a.observedAt > b.observedAt || a.observedAt === b.observedAt && (a.id || "") > (b.id || "");
-  function summarize(snapshot, config, policy = "native", basis = "complete") {
-    const valuation = core.evaluate(snapshot, config, policy);
+  function summarize(snapshot, config, policy = "native", basis = "complete", precomputedValuation = null) {
+    const valuation = precomputedValuation && precomputedValuation.policy === policy ? precomputedValuation : core.evaluate(snapshot, config, policy);
     const values = { total: basis === "known" || valuation.complete ? valuation.knownTotal : null };
     for (const id of Object.keys(valuation.totals)) values[id] = basis === "known" || valuation.categoryComplete[id] ? valuation.totals[id] : null;
     return { id: snapshot.id, at: snapshot.observedAt, day: dayKey(snapshot.observedAt), values,
@@ -394,44 +455,66 @@ SOFTWARE.
     }
     // The live overview is not a saved sampling point. Never append it to the chart.
     const points = [...byId.values()].sort((a, b) => a.snapshot.observedAt - b.snapshot.observedAt || a.snapshot.id.localeCompare(b.snapshot.id)).map(entry => summarizePoint(entry.snapshot, entry.config, policy, basis));
-    const current = currentEntry?.config ? summarizePoint(owner, currentEntry.config, policy, basis) : null;
+    const current = currentEntry?.config ? summarizePoint(owner, currentEntry.config, policy, basis, currentEntry.valuation) : null;
     const first = sameOwner(firstEntry) && firstEntry.config && firstEntry.snapshot.observedAt <= owner.observedAt ? summarizePoint(firstEntry.snapshot, firstEntry.config, policy, basis) : points[0] || null;
     return assemble(points, current, first);
   }
   function assemble(points, current, first = points[0] || null) {
-    const baseline = points.filter(point => point.day < current?.day).at(-1) || (first?.at < current?.at ? first : null);
+    let baseline = null;
+    if (current) {
+      for (let i = points.length - 1; i >= 0; i--) {
+        if (points[i].day < current.day) { baseline = points[i]; break; }
+      }
+    }
+    if (!baseline && first?.at < current?.at) baseline = first;
     const byDay = new Map();
-    for (const point of points) byDay.set(point.day, point);
+    for (let i = 0; i < points.length; i++) byDay.set(points[i].day, points[i]);
     const dayPoints = [...byDay.values()];
-    const daily = dayPoints.map((point, index) => {
-      const previous = dayPoints[index - 1], adjacent = previous && dayNumber(point.at) - dayNumber(previous.at) === 1;
-      return { ...point, delta: adjacent ? pointChange(point, previous).amount : null };
-    });
-    const yesterday = dayPoints.filter(point => current && dayNumber(point.at) === dayNumber(current.at) - 1).at(-1);
+    const currentDay = current ? dayNumber(current.at) : null;
+    let yesterday = null, recentSum = 0, recentCount = 0;
+    const daily = new Array(dayPoints.length);
+    for (let index = 0; index < dayPoints.length; index++) {
+      const point = dayPoints[index], previous = dayPoints[index - 1];
+      const pDay = dayNumber(point.at);
+      const adjacent = previous && pDay - dayNumber(previous.at) === 1;
+      const delta = adjacent ? pointChange(point, previous).amount : null;
+      const item = { ...point, delta };
+      daily[index] = item;
+      if (currentDay != null) {
+        if (pDay === currentDay - 1) yesterday = point;
+        if (pDay > currentDay - 7 && delta != null) { recentSum += delta; recentCount++; }
+      }
+    }
     const today = pointChange(current, yesterday).amount;
-    const recent = daily.filter(point => current && dayNumber(point.at) > dayNumber(current.at) - 7 && point.delta != null);
-    return { points, current, first, baseline, daily, today, average: recent.length ? recent.reduce((sum, point) => sum + point.delta, 0) / recent.length : null, averageDays: recent.length };
+    return { points, current, first, baseline, daily, today, average: recentCount ? recentSum / recentCount : null, averageDays: recentCount };
   }
   function buildSummaries(summaries, currentEntry, basis = "known") {
     const owner = currentEntry?.snapshot;
-    const points = (summaries || []).filter(row => row.server === owner?.server && row.characterId === owner?.characterId && row.observedAt <= owner.observedAt)
-      .map(row => ({ id: row.id, at: row.observedAt, day: dayKey(row.observedAt), basis, coverage: Object.keys(row.totals).join(","),
-        values: { total: basis === "known" || row.complete ? row.knownTotal : null,
-          ...Object.fromEntries(Object.entries(row.totals).map(([id, value]) => [id, basis === "known" || row.categoryComplete[id] ? value : null])) },
-        knownTotal: row.knownTotal, unpriced: row.unpriced, unpricedByCategory: row.unpricedByCategory, stale: row.stale,
+    const points = [];
+    for (const row of summaries || []) {
+      if (row.server !== owner?.server || row.characterId !== owner?.characterId || row.observedAt > owner.observedAt) continue;
+      const values = { total: basis === "known" || row.complete ? row.knownTotal : null };
+      const totalKeys = Object.keys(row.totals);
+      for (let i = 0; i < totalKeys.length; i++) {
+        const id = totalKeys[i];
+        values[id] = basis === "known" || row.categoryComplete[id] ? row.totals[id] : null;
+      }
+      points.push({ id: row.id, at: row.observedAt, day: dayKey(row.observedAt), basis, coverage: totalKeys.join(","),
+        values, knownTotal: row.knownTotal, unpriced: row.unpriced, unpricedByCategory: row.unpricedByCategory, stale: row.stale,
         valuation: { totals: row.totals, categoryComplete: row.categoryComplete },
-        snapshot: { id: row.id, schema: row.schema, server: row.server, characterId: row.characterId, observedAt: row.observedAt, rulesId: row.rulesId } }))
-      .sort((a, b) => a.at - b.at || a.id.localeCompare(b.id));
-    return assemble(points, currentEntry?.config ? summarize(owner, currentEntry.config, "native", basis) : null);
+        snapshot: { id: row.id, schema: row.schema, server: row.server, characterId: row.characterId, observedAt: row.observedAt, rulesId: row.rulesId } });
+    }
+    points.sort((a, b) => a.at - b.at || a.id.localeCompare(b.id));
+    return assemble(points, currentEntry?.config ? summarize(owner, currentEntry.config, "native", basis, currentEntry.valuation) : null);
   }
   function createBuilder() {
     // The view treats loaded records/configs as immutable. New reads get new
     // objects; weak keys release discarded histories without a global ID cache.
     const cache = new WeakMap();
-    function cached(snapshot, config, policy, basis) {
+    function cached(snapshot, config, policy, basis, precomputedValuation = null) {
       let entry = cache.get(snapshot);
       if (!entry || entry.config !== config || entry.policy !== policy || entry.basis !== basis) {
-        entry = { config, policy, basis, point: summarize(snapshot, config, policy, basis) };
+        entry = { config, policy, basis, point: summarize(snapshot, config, policy, basis, precomputedValuation) };
         cache.set(snapshot, entry);
       }
       return entry.point;
@@ -494,25 +577,49 @@ SOFTWARE.
   function select(model, chosen) {
     const ids = categories(chosen), cache = new Map();
     if (ids.length === categoryIds.length) return model;
+    const coverage = ids.join(","), idSet = new Set(ids);
     const point = p => {
       if (!p) return p;
-      if (!cache.has(p)) {
-        const values = ids.map(id => p.values[id]);
-        cache.set(p, { ...p, coverage: ids.join(","), values: { ...p.values, total: values.every(Number.isFinite) ? core.amount(values.reduce((sum, n) => sum + n, 0)) : null },
-          unpriced: p.unpricedByCategory ? ids.reduce((sum, id) => sum + (p.unpricedByCategory[id] || 0), 0) : p.valuation.lines.filter(row => ids.includes(row.category) && row.subtotal == null).length });
+      let mapped = cache.get(p);
+      if (!mapped) {
+        let sum = 0, allFinite = true;
+        for (let i = 0; i < ids.length; i++) {
+          const v = p.values[ids[i]];
+          if (Number.isFinite(v)) sum += v;
+          else allFinite = false;
+        }
+        let unpriced = 0;
+        if (p.unpricedByCategory) {
+          for (let i = 0; i < ids.length; i++) unpriced += p.unpricedByCategory[ids[i]] || 0;
+        } else {
+          const lines = p.valuation.lines;
+          for (let i = 0; i < lines.length; i++) {
+            if (lines[i].subtotal == null && idSet.has(lines[i].category)) unpriced++;
+          }
+        }
+        mapped = { ...p, coverage, values: { ...p.values, total: allFinite ? core.amount(sum) : null }, unpriced };
+        cache.set(p, mapped);
       }
-      return cache.get(p);
+      return mapped;
     };
     const current = point(model.current), points = model.points.map(point);
-    const daily = model.daily.map((p, index) => {
-      const previous = model.daily[index - 1], now = point(p);
-      return { ...now, delta: previous && history.dayNumber(p.at) - history.dayNumber(previous.at) === 1 ? history.change(now.values.total, point(previous).values.total).amount : null };
-    });
-    const yesterday = daily.find(p => current && history.dayNumber(p.at) === history.dayNumber(current.at) - 1);
-    const recent = daily.filter(p => current && history.dayNumber(p.at) > history.dayNumber(current.at) - 7 && p.delta != null);
+    const currentDay = current ? history.dayNumber(current.at) : null;
+    let yesterday = null, recentSum = 0, recentCount = 0;
+    const daily = new Array(model.daily.length);
+    for (let index = 0; index < model.daily.length; index++) {
+      const p = model.daily[index], previous = model.daily[index - 1], now = point(p);
+      const pDay = history.dayNumber(p.at);
+      const delta = previous && pDay - history.dayNumber(previous.at) === 1 ? history.change(now.values.total, point(previous).values.total).amount : null;
+      const item = { ...now, delta };
+      daily[index] = item;
+      if (currentDay != null) {
+        if (pDay === currentDay - 1 && !yesterday) yesterday = item;
+        if (pDay > currentDay - 7 && delta != null) { recentSum += delta; recentCount++; }
+      }
+    }
     return { ...model, points, current, first: point(model.first), baseline: point(model.baseline), daily,
       today: history.change(current?.values.total, yesterday?.values.total).amount,
-      average: recent.length ? recent.reduce((sum, p) => sum + p.delta, 0) / recent.length : null, averageDays: recent.length };
+      average: recentCount ? recentSum / recentCount : null, averageDays: recentCount };
   }
   function open(indexedDB = root.indexedDB) {
     return new Promise((resolve, reject) => {
@@ -591,13 +698,22 @@ SOFTWARE.
       done(result);
     });
   }
+  let connectionSeq = 0;
   function connect(callback) {
-    const receive = () => callback();
+    const senderId = `analysis:${++connectionSeq}:${Math.random().toString(36).slice(2)}`;
+    const receiveChannel = () => callback();
+    const receiveEvent = event => { if (event?.detail === senderId) return; callback(); };
     let channel = null;
-    try { if (typeof root.BroadcastChannel === "function") { channel = new root.BroadcastChannel(channelName); channel.onmessage = receive; } } catch {}
-    root.addEventListener(channelName, receive);
-    return { announce() { channel?.postMessage(null); root.dispatchEvent(new root.Event(channelName)); },
-      close() { root.removeEventListener(channelName, receive); channel?.close(); } };
+    try { if (typeof root.BroadcastChannel === "function") { channel = new root.BroadcastChannel(channelName); channel.onmessage = receiveChannel; } } catch {}
+    root.addEventListener(channelName, receiveEvent);
+    return {
+      announce() {
+        channel?.postMessage(null);
+        const EventCtor = root.CustomEvent || root.Event;
+        root.dispatchEvent(new EventCtor(channelName, { detail: senderId }));
+      },
+      close() { root.removeEventListener(channelName, receiveEvent); channel?.close(); }
+    };
   }
   api.analysis = Object.freeze({ databaseName, categoryIds, categories, date, text, select, open, read, saveCategories, saveNote, validateBackup, exportNotes, importNotes, connect });
 })(globalThis);
@@ -654,15 +770,40 @@ SOFTWARE.
   }
   async function prepareRecord(snapshot, config) {
     const rulesId = config.id, clean = core.normalize({ ...snapshot, rulesId });
-    const fingerprint = await core.digest({ ...clean, observedAt: 0 });
-    const id = await core.digest(clean);
+    const cleanKeys = Object.keys(clean).sort();
+    const parts = Object.create(null);
+    for (let i = 0; i < cleanKeys.length; i++) {
+      const k = cleanKeys[i];
+      parts[k] = core.canonical(clean[k]);
+    }
+    const buildCanon = (keys, overrideKey = null, overrideVal = null) => {
+      const out = ["{"];
+      for (let i = 0; i < keys.length; i++) {
+        if (i) out.push(",");
+        const k = keys[i];
+        out.push(JSON.stringify(k), ":", k === overrideKey ? overrideVal : parts[k]);
+      }
+      out.push("}");
+      return out.join("");
+    };
+    const fpCanon = buildCanon(cleanKeys, "observedAt", "0");
+    const idCanon = buildCanon(cleanKeys);
+    let data = null, contentCanon = null;
+    if (clean.schema >= 3) {
+      data = { schema: clean.schema, ...core.scope(clean), rulesId, items: clean.items, rooms: clean.rooms, listings: clean.listings, quotes: clean.quotes };
+      if (clean.schema >= 4) { data.abilities = clean.abilities; data.shrines = clean.shrines; }
+      contentCanon = buildCanon(Object.keys(data).sort());
+    }
+    const [fingerprint, id, contentId] = await Promise.all([
+      core.digestCanonical(fpCanon),
+      core.digestCanonical(idCanon),
+      contentCanon ? core.digestCanonical(contentCanon) : null
+    ]);
     const record = { ...clean, id, fingerprint }, prepared = { record, config };
     if (record.schema >= 3) {
       const { items, rooms, listings, quotes, abilities, shrines, ...header } = record;
-      const data = { schema: record.schema, ...core.scope(record), rulesId, items, rooms, listings, quotes };
-      if (record.schema >= 4) Object.assign(data, { abilities, shrines });
-      prepared.content = { id: await core.digest(data), data };
-      prepared.storedRecord = { ...header, contentId: prepared.content.id };
+      prepared.content = { id: contentId, data };
+      prepared.storedRecord = { ...header, contentId };
     }
     return prepared;
   }
@@ -677,8 +818,37 @@ SOFTWARE.
   }
   // Storage encoding is independent of the immutable logical snapshot/content hashes.
   const fields = ["items", "rooms", "listings", "quotes", "abilities", "shrines"];
-  const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
   const own = (object, key) => Object.prototype.hasOwnProperty.call(object, key);
+  function same(a, b) {
+    if (a === b) return true;
+    if (a == null || b == null || typeof a !== "object" || typeof b !== "object") return false;
+    const aArr = Array.isArray(a);
+    if (aArr !== Array.isArray(b)) return false;
+    if (aArr) {
+      if (a.length !== b.length) return false;
+      for (let i = 0; i < a.length; i++) if (!same(a[i], b[i])) return false;
+      return true;
+    }
+    const keysA = Object.keys(a), keysB = Object.keys(b);
+    if (keysA.length !== keysB.length) return false;
+    for (let i = 0; i < keysA.length; i++) {
+      const k = keysA[i];
+      if (!own(b, k) || !same(a[k], b[k])) return false;
+    }
+    return true;
+  }
+  function mergeAdds(kept, add) {
+    if (!add.length) return kept;
+    const merged = new Array(kept.length + add.length);
+    let ki = 0, ai = 0, out = 0;
+    while (ai < add.length) {
+      const targetIndex = add[ai][0];
+      while (out < targetIndex) merged[out++] = kept[ki++];
+      merged[out++] = add[ai++][1];
+    }
+    while (ki < kept.length) merged[out++] = kept[ki++];
+    return merged;
+  }
   const identity = (row, field) => field === "items" ? row.stackKey || `${row.itemHrid}:${row.enhancementLevel}:${row.itemLocationHrid}:${row.id}`
     : field === "listings" ? String(row.id) : row[{ rooms: "houseRoomHrid", abilities: "abilityHrid", shrines: "guildBuffHrid" }[field]];
   function objectPatch(before, after) {
@@ -690,12 +860,14 @@ SOFTWARE.
     const old = new Map(before.map((row, index) => [identity(row, field), index])), next = new Set(after.map(row => identity(row, field)));
     // Ambiguous identities must retain their full error semantics, including order.
     if (old.size !== before.length || next.size !== after.length) return { full: after };
-    const remove = before.flatMap((row, index) => next.has(identity(row, field)) ? [] : [index]);
-    const add = after.flatMap((row, index) => old.has(identity(row, field)) ? [] : [[index, row]]);
-    const removed = new Set(remove), rebuilt = before.filter((_, index) => !removed.has(index));
-    for (const [index, row] of add) rebuilt.splice(index, 0, row);
-    if (rebuilt.some((row, index) => identity(row, field) !== identity(after[index], field))) return { full: after };
-    const update = after.flatMap((row, index) => same(rebuilt[index], row) ? [] : [[index, objectPatch(rebuilt[index], row)]]);
+    const remove = [], add = [];
+    for (let i = 0; i < before.length; i++) if (!next.has(identity(before[i], field))) remove.push(i);
+    for (let i = 0; i < after.length; i++) if (!old.has(identity(after[i], field))) add.push([i, after[i]]);
+    const removed = new Set(remove), kept = remove.length ? before.filter((_, index) => !removed.has(index)) : before;
+    const rebuilt = mergeAdds(kept, add);
+    for (let i = 0; i < rebuilt.length; i++) if (identity(rebuilt[i], field) !== identity(after[i], field)) return { full: after };
+    const update = [];
+    for (let i = 0; i < after.length; i++) if (!same(rebuilt[i], after[i])) update.push([i, objectPatch(rebuilt[i], after[i])]);
     return { remove, add, update };
   }
   function makePatch(before, after) {
@@ -719,14 +891,16 @@ SOFTWARE.
       if (field === "quotes") { data[field] = applyObject(data[field], patch); continue; }
       if (own(patch, "full")) { data[field] = patch.full; continue; }
       if (!Array.isArray(data[field]) || !Array.isArray(patch.remove) || !Array.isArray(patch.add) || !Array.isArray(patch.update)) throw new Error("资产增量清单无效");
-      const list = [...data[field]], removed = new Set(patch.remove), changed = new Set();
-      if (removed.size !== patch.remove.length || patch.remove.some(index => !Number.isSafeInteger(index) || index < 0 || index >= list.length)) throw new Error("资产增量移除位置无效");
-      for (const index of [...removed].sort((a, b) => b - a)) list.splice(index, 1);
+      const source = data[field], removed = new Set(patch.remove), changed = new Set();
+      if (removed.size !== patch.remove.length || patch.remove.some(index => !Number.isSafeInteger(index) || index < 0 || index >= source.length)) throw new Error("资产增量移除位置无效");
+      const kept = removed.size ? source.filter((_, index) => !removed.has(index)) : [...source];
       let last = -1;
-      for (const pair of patch.add) {
-        if (!Array.isArray(pair) || pair.length !== 2 || !Number.isSafeInteger(pair[0]) || pair[0] <= last || pair[0] > list.length) throw new Error("资产增量新增位置无效");
-        last = pair[0]; list.splice(pair[0], 0, pair[1]);
+      for (let ai = 0; ai < patch.add.length; ai++) {
+        const pair = patch.add[ai];
+        if (!Array.isArray(pair) || pair.length !== 2 || !Number.isSafeInteger(pair[0]) || pair[0] <= last || pair[0] > kept.length + ai) throw new Error("资产增量新增位置无效");
+        last = pair[0];
       }
+      const list = mergeAdds(kept, patch.add);
       for (const pair of patch.update) {
         if (!Array.isArray(pair) || pair.length !== 2 || !Number.isSafeInteger(pair[0]) || pair[0] < 0 || pair[0] >= list.length || changed.has(pair[0])) throw new Error("资产增量更新位置无效");
         changed.add(pair[0]); list[pair[0]] = applyObject(list[pair[0]], pair[1]);
@@ -743,17 +917,38 @@ SOFTWARE.
       schema: content.data.schema, ...core.scope(content.data), rulesId: content.data.rulesId, patch: makePatch(base.data, content.data) };
     return JSON.stringify(delta).length < JSON.stringify(full).length * 0.8 ? delta : full;
   }
-  function readContents(tx, records, done, fail) {
-    const ids = [...new Set(records.filter(row => row.schema >= 3 || row.legacyContentId).map(row => row.contentId || row.legacyContentId))], contents = new Map(), waiting = new Map(), raw = new Map();
+  function readContents(tx, records, done, fail, sharedCache = null) {
+    const ids = [...new Set(records.filter(row => row.schema >= 3 || row.legacyContentId).map(row => row.contentId || row.legacyContentId))], contents = new Map(), waiting = new Map(), raw = new Map(), baseOf = new Map();
     contents.raw = raw;
     if (!ids.length) { done(contents); return; }
     let failed = false;
     const abort = error => { if (!failed) { failed = true; fail(error); } };
+    function touchCache(id, value) {
+      if (!sharedCache) return;
+      sharedCache.delete(id);
+      sharedCache.set(id, value);
+      if (sharedCache.size > 128) sharedCache.delete(sharedCache.keys().next().value);
+    }
     function load(id, path, callback) {
       if (failed) return;
       if (!/^[a-f0-9]{64}$/.test(id || "") || path.has(id) || path.size > maxDeltaDepth) { abort(new Error("资产增量循环、深度或内容引用无效")); return; }
       if (contents.has(id)) { callback(contents.get(id)); return; }
-      if (waiting.has(id)) { waiting.get(id).push(callback); return; }
+      if (sharedCache?.has(id)) {
+        const cached = sharedCache.get(id);
+        touchCache(id, cached);
+        contents.set(id, cached);
+        callback(cached);
+        return;
+      }
+      if (waiting.has(id)) {
+        let cur = id, depth = path.size;
+        while (cur) {
+          if (path.has(cur) || ++depth > maxDeltaDepth + 1) { abort(new Error("资产增量循环、深度或内容引用无效")); return; }
+          cur = baseOf.get(cur);
+        }
+        waiting.get(id).push(callback);
+        return;
+      }
       waiting.set(id, [callback]);
       const request = tx.objectStore("contents").get(id);
       request.onsuccess = () => {
@@ -761,16 +956,23 @@ SOFTWARE.
         const value = request.result;
         if (!value) { abort(new Error("资产内容缺失，历史记录未被删除；请从备份恢复")); return; }
         raw.set(id, value);
-        const finish = expanded => { contents.set(id, expanded); const callbacks = waiting.get(id); waiting.delete(id); for (const next of callbacks) next(expanded); };
+        const finish = expanded => {
+          contents.set(id, expanded);
+          touchCache(id, expanded);
+          const callbacks = waiting.get(id);
+          waiting.delete(id);
+          for (const next of callbacks) next(expanded);
+        };
         if (value.encoding) {
+          baseOf.set(id, value.baseId);
           const nextPath = new Set(path); nextPath.add(id);
           load(value.baseId, nextPath, base => { try { finish(restoreContent(value, base)); } catch (error) { abort(error); } });
         } else finish(value);
       };
     }
-    let index = 0;
-    const next = () => { if (failed) return; if (index === ids.length) done(contents); else load(ids[index++], new Set(), next); };
-    next();
+    let remaining = ids.length;
+    const onOne = () => { if (!failed && --remaining === 0) done(contents); };
+    for (let i = 0; i < ids.length; i++) load(ids[i], new Set(), onOne);
   }
   function summarize(record, config) {
     const valuation = core.evaluate(record, config, "native"), unpricedByCategory = Object.fromEntries(Object.keys(valuation.totals).map(key => [key, 0]));
@@ -915,6 +1117,7 @@ SOFTWARE.
     const result = (count, legacyCount, complete) => ({ summaries: [...byId.values()].sort((a, b) => a.observedAt - b.observedAt || a.id.localeCompare(b.id)), count, legacyCount, complete, entries: [] });
     if (cached.meta?.complete && byId.size + cached.meta.legacyCount === cached.meta.count) return result(cached.meta.count, cached.meta.legacyCount, true);
     let after = null, count = 0, legacyCount = 0, batches = 0;
+    const rulesCache = new Map(), contentCache = new Map();
     if (byId.size) options.onProgress?.(result(cached.meta?.count || byId.size, cached.meta?.legacyCount || 0, false));
     for (;;) {
       cancelled();
@@ -923,17 +1126,18 @@ SOFTWARE.
         const range = root.IDBKeyRange.bound(after || [owner.server, owner.characterId, 0, ""], [owner.server, owner.characterId, Number.MAX_SAFE_INTEGER, "\uffff"], Boolean(after));
         const cursor = index.openCursor(range);
         const finish = () => {
-          const missing = rows.filter(row => [2, 3, 4].includes(row.schema) && !byId.has(row.id)), configs = new Map(), ids = [...new Set(missing.map(row => row.rulesId))];
+          const missing = rows.filter(row => [2, 3, 4].includes(row.schema) && !byId.has(row.id));
+          const missingRuleIds = [...new Set(missing.map(row => row.rulesId))].filter(id => !rulesCache.has(id));
           const expandRows = () => readContents(tx, missing, contents => {
             try { done({ rows, entries: missing.map(row => {
-              if (!configs.has(row.rulesId)) throw new Error("历史估值规则缺失");
-              return { snapshot: expand(row, contents.get(row.contentId)), config: configs.get(row.rulesId) };
+              if (!rulesCache.has(row.rulesId)) throw new Error("历史估值规则缺失");
+              return { snapshot: expand(row, contents.get(row.contentId)), config: rulesCache.get(row.rulesId) };
             }) }); } catch (error) { fail(error); }
-          }, fail);
-          if (!ids.length) { expandRows(); return; }
-          let remaining = ids.length;
-          for (const id of ids) { const req = tx.objectStore("rules").get(id); req.onsuccess = () => {
-            if (req.result) configs.set(id, req.result.data);
+          }, fail, contentCache);
+          if (!missingRuleIds.length) { expandRows(); return; }
+          let remaining = missingRuleIds.length;
+          for (const id of missingRuleIds) { const req = tx.objectStore("rules").get(id); req.onsuccess = () => {
+            if (req.result) rulesCache.set(id, req.result.data);
             if (--remaining === 0) expandRows();
           }; }
         };
@@ -1078,8 +1282,9 @@ SOFTWARE.
     else delete restored.contents;
     return restored;
   }
-  async function importData(db, data) {
-    const { owner, prepared, contents, expandedContents } = await validateImport(data);
+  async function importData(db, data, prevalidated = null) {
+    const { owner, prepared, contents, expandedContents } = prevalidated || await validateImport(data);
+    const hasLegacy = prepared.some(entry => ![2, 3, 4].includes(entry.record.schema));
     // One atomic merge: failed import cannot leave half a history or a broken head.
     await transaction(db, stores.filter(name => name !== "leases"), "readwrite", (tx, done) => {
       for (const [id, content] of contents) {
@@ -1089,8 +1294,10 @@ SOFTWARE.
         const request = tx.objectStore("contents").get(id);
         request.onsuccess = () => { if (!request.result) tx.objectStore("contents").put(content); };
       }
-      tx.objectStore("historyMeta").delete([owner.server, owner.characterId]);
-      const request = tx.objectStore("heads").get([owner.server, owner.characterId]);
+      const key = [owner.server, owner.characterId];
+      const metaReq = hasLegacy ? null : tx.objectStore("historyMeta").get(key);
+      if (hasLegacy) tx.objectStore("historyMeta").delete(key);
+      const request = tx.objectStore("heads").get(key);
       request.onsuccess = () => {
         let head = request.result; const writtenContents = new Set(contents.keys());
         for (const entry of prepared) {
@@ -1100,19 +1307,36 @@ SOFTWARE.
             ...owner, snapshotId: record.id, fingerprint: record.fingerprint, observedAt: record.observedAt, checkpointAt: record.observedAt };
         }
         if (head) tx.objectStore("heads").put(head);
-        done(prepared.length);
+        if (hasLegacy) { done(prepared.length); return; }
+        const total = tx.objectStore("snapshots").index("scope").count(key);
+        const native = tx.objectStore("summaries").index("scope").count(key);
+        const finalizeMeta = () => {
+          if (metaReq.readyState !== "done" || total.readyState !== "done" || native.readyState !== "done") return;
+          const prev = metaReq.result;
+          const legacyCount = prev?.complete ? prev.legacyCount : 0;
+          if ((prev?.complete || !prev) && total.result === native.result + legacyCount) {
+            tx.objectStore("historyMeta").put({ ...owner, count: total.result, legacyCount, complete: true });
+          } else {
+            tx.objectStore("historyMeta").delete(key);
+          }
+          done(prepared.length);
+        };
+        metaReq.onsuccess = total.onsuccess = native.onsuccess = finalizeMeta;
       };
     });
     return { owner, count: prepared.length };
   }
+  let connectionSeq = 0;
   function connect(onChange = () => {}) {
+    const senderId = `store:${++connectionSeq}:${Math.random().toString(36).slice(2)}`;
     let channel = typeof root.BroadcastChannel === "function" ? new root.BroadcastChannel(channelName) : null;
-    const receive = () => onChange(); // Hints carry no trusted records. Always reread IndexedDB.
-    if (channel) channel.onmessage = receive;
-    root.document?.addEventListener(channelName, receive);
+    const receiveChannel = () => onChange(); // Hints carry no trusted records. Always reread IndexedDB.
+    const receiveEvent = event => { if (event?.detail === senderId) return; onChange(); };
+    if (channel) channel.onmessage = receiveChannel;
+    root.document?.addEventListener(channelName, receiveEvent);
     return {
-      announce() { channel?.postMessage({ version: 1 }); root.document?.dispatchEvent(new root.CustomEvent(channelName)); },
-      close() { channel?.close(); channel = null; root.document?.removeEventListener(channelName, receive); }
+      announce() { channel?.postMessage({ version: 1 }); root.document?.dispatchEvent(new root.CustomEvent(channelName, { detail: senderId })); },
+      close() { channel?.close(); channel = null; root.document?.removeEventListener(channelName, receiveEvent); }
     };
   }
   api.store = Object.freeze({ databaseName, dbVersion, stores, channelName, open, prepare, savePrepared, readLatest, readSnapshot, readHistory, summarize, encoding: Object.freeze({ encodeContent, restoreContent, maxDeltaDepth }), lease, exportData, validateImport, compactBackup, restoreBackup, importData, connect });
@@ -1156,13 +1380,36 @@ SOFTWARE.
     }
     return { marketValuesVersion: data.marketValuesVersion, marketItemValues: values };
   }
+  function samePrices(a, b) {
+    if (a === b) return true;
+    if (!a || !b) return false;
+    const keysA = Object.keys(a), keysB = Object.keys(b);
+    if (keysA.length !== keysB.length) return false;
+    for (let i = 0; i < keysA.length; i++) {
+      const hrid = keysA[i], la = a[hrid], lb = b[hrid];
+      if (!lb) return false;
+      const lkA = Object.keys(la), lkB = Object.keys(lb);
+      if (lkA.length !== lkB.length) return false;
+      for (let j = 0; j < lkA.length; j++) {
+        const level = lkA[j];
+        if (la[level] !== lb[level]) return false;
+      }
+    }
+    return true;
+  }
   function create({ storage = root.localStorage, decompress, fetch = root.fetch.bind(root), hostname = root.location.hostname, now = Date.now, onChange = () => {} } = {}) {
     if (!/^(?:www\.|test\.)?milkywayidle(?:cn)?\.com$/.test(hostname)) throw new Error("不支持的官方游戏域名");
-    let data = null, observedAt = null, source = "", error = "", pending = null, rawCache = null, stopped = false;
+    let data = null, observedAt = null, checkedAt = null, source = "", error = "", pending = null, rawCache = null, stopped = false;
     const url = `https://${hostname}/game_data/market_values.json`;
     function accept(next, origin) {
       if (data && next.marketValuesVersion < data.marketValuesVersion) return false;
-      data = next; observedAt = now(); source = origin; error = ""; onChange(); return true;
+      const at = now();
+      checkedAt = at;
+      if (data && next.marketValuesVersion === data.marketValuesVersion && samePrices(data.marketItemValues, next.marketItemValues)) {
+        if (error) { error = ""; observedAt = at; source = origin; onChange(); }
+        return true;
+      }
+      data = next; observedAt = at; source = origin; error = ""; onChange(); return true;
     }
     function readGameCache() {
       try {
@@ -1192,6 +1439,7 @@ SOFTWARE.
       return pending;
     }
     return { refresh, readGameCache, quote: item => data?.marketItemValues[item.itemHrid]?.[String(item.enhancementLevel || 0)] ?? null,
+      checkedAt: () => checkedAt,
       state: () => ({ version: data?.marketValuesVersion ?? null, observedAt, source, error }), destroy() { stopped = true; } };
   }
   api.nativePrices = Object.freeze({ normalize, create });
@@ -1314,34 +1562,6 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
       return entries;
     }
 
-    function webpackLocaleModuleMap(entries) {
-      const moduleMap = new Map();
-      const pattern = /["']\.\/([^"'\\]+)\/index\.js["']\s*:\s*\[\s*(\d+)\s*,\s*(\d+)\s*\]/g;
-      let scanned = 0;
-      for (const entry of entries) {
-        for (const factory of Object.values(entry[1])) {
-          if (typeof factory !== "function" || scanned >= MAX_WEBPACK_FACTORIES) continue;
-          scanned += 1;
-          let source;
-          try {
-            source = Function.prototype.toString.call(factory);
-          } catch (_) {
-            continue;
-          }
-          if (!source.includes("./zh-TW/index.js")) continue;
-          for (const match of source.matchAll(pattern)) {
-            const locale = String(match[1] || "")
-              .trim()
-              .toLowerCase()
-              .replaceAll("_", "-");
-            if (locale === "zh" || locale === "zh-cn" || locale === "zh-hans" || locale.startsWith("zh-hans-"))
-              moduleMap.set("zh-CN", String(match[2]));
-          }
-        }
-      }
-      return moduleMap;
-    }
-
     function runWebpackLocaleFactory(factory) {
       const module = { exports: {} };
       const exports = module.exports;
@@ -1387,26 +1607,43 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
     function extractWebpackItemNameCatalog(pageWindow) {
       const entries = webpackChunkEntries(pageWindow);
       if (!entries.length) return { names: Object.create(null), entryCount: 0, valid: false, source: "webpack-locale" };
-      const expectedModuleId = webpackLocaleModuleMap(entries).get("zh-CN");
-      const preferred = [];
+      const pattern = /["']\.\/([^"'\\]+)\/index\.js["']\s*:\s*\[\s*(\d+)\s*,\s*(\d+)\s*\]/g;
+      let expectedModuleId = null;
+      const byId = new Map();
       const fallback = [];
       let scanned = 0;
-      for (const entry of entries) {
+      outer: for (const entry of entries) {
         for (const [moduleId, factory] of Object.entries(entry[1])) {
           if (typeof factory !== "function" || scanned >= MAX_WEBPACK_FACTORIES) continue;
           scanned += 1;
-          if (expectedModuleId && moduleId === expectedModuleId) {
-            preferred.push(factory);
+          if (expectedModuleId) {
+            if (moduleId === expectedModuleId) {
+              byId.set(moduleId, factory);
+              break outer;
+            }
             continue;
           }
-          if (expectedModuleId || fallback.length >= MAX_WEBPACK_CANDIDATES) continue;
+          byId.set(moduleId, factory);
           let source;
           try {
             source = Function.prototype.toString.call(factory);
           } catch (_) {
             continue;
           }
+          if (source.includes("./zh-TW/index.js")) {
+            for (const match of source.matchAll(pattern)) {
+              const locale = String(match[1] || "")
+                .trim()
+                .toLowerCase()
+                .replaceAll("_", "-");
+              if (locale === "zh" || locale === "zh-cn" || locale === "zh-hans" || locale.startsWith("zh-hans-"))
+                expectedModuleId = String(match[2]);
+            }
+            if (expectedModuleId && byId.has(expectedModuleId)) break outer;
+            continue;
+          }
           if (
+            fallback.length < MAX_WEBPACK_CANDIDATES &&
             source.includes("itemNames") &&
             source.includes("actionNames") &&
             source.includes("monsterNames") &&
@@ -1415,6 +1652,7 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
             fallback.push(factory);
         }
       }
+      const preferred = expectedModuleId && byId.has(expectedModuleId) ? [byId.get(expectedModuleId)] : [];
       for (const factory of [...preferred, ...fallback].slice(0, MAX_WEBPACK_CANDIDATES)) {
         try {
           const resources = runWebpackLocaleFactory(factory);
@@ -1435,8 +1673,29 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
   function installer(options, catalogFactory) {
     if (window.__mwiAssetsBridgeV1) return;
     window.__mwiAssetsBridgeV1 = true;
-    const catalog = catalogFactory(); let webpackNames = {}, lastWebpackRead = 0;
+    const catalog = catalogFactory();
+    const CJK = /[\u3400-\u9fff]/;
     const validHrid = value => /^\/items\/[a-z0-9_]+$/.test(value || "");
+    let cachedCatalog = Object.create(null), cachedCatalogCount = 0, lastWebpackRead = 0, webpackDone = false;
+    let cachedFiber = null;
+    function isLiveController(fiber) {
+      const value = fiber?.stateNode?.state;
+      return value?.character?.id && !value.isLoading && !value.isFullDisconnected && value.characterItemMap ? value : null;
+    }
+    function getControllerState() {
+      if (cachedFiber) {
+        let live = isLiveController(cachedFiber);
+        if (live) return live;
+        if (cachedFiber.alternate) {
+          live = isLiveController(cachedFiber.alternate);
+          if (live) { cachedFiber = cachedFiber.alternate; return live; }
+        }
+        cachedFiber = null;
+      }
+      const found = find(fiber => isLiveController(fiber) ? fiber : null, false);
+      if (found) { cachedFiber = found; return found.stateNode.state; }
+      return null;
+    }
     function fibers(element) {
       if (!element) return [];
       return Object.getOwnPropertyNames(element)
@@ -1476,42 +1735,79 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
       }
       return null;
     }
-    function namesFor(hrids) {
+    function absorbNames(values) {
+      if (!values || typeof values !== "object") return 0;
+      let added = 0;
+      for (const [rawKey, value] of Object.entries(values)) {
+        if (typeof value !== "string" || !CJK.test(value)) continue;
+        const hrid = rawKey.startsWith("/items/") ? rawKey : `/items/${rawKey}`;
+        if (!validHrid(hrid)) continue;
+        if (!(hrid in cachedCatalog)) cachedCatalogCount++;
+        cachedCatalog[hrid] = value.slice(0, 160);
+        added++;
+      }
+      return added;
+    }
+    function pickNames(hrids) {
       const names = {};
-      const merge = (values) => {
-        for (const hrid of hrids) {
-          const value = values?.[hrid];
-          if (typeof value === "string" && /[\u3400-\u9fff]/.test(value)) names[hrid] = value.slice(0, 160);
-        }
-      };
-      merge(catalog.extractOfficialItemNameCatalog([window.i18next, window.i18n, window.mwi?.lang]).names);
+      for (let i = 0; i < hrids.length; i++) {
+        const hrid = hrids[i];
+        if (hrid in cachedCatalog) names[hrid] = cachedCatalog[hrid];
+      }
+      return names;
+    }
+    function allFound(hrids) {
+      for (let i = 0; i < hrids.length; i++) if (!(hrids[i] in cachedCatalog)) return false;
+      return true;
+    }
+    function namesFor(hrids) {
+      if (cachedCatalogCount >= 50 || (cachedCatalogCount > 0 && allFound(hrids))) return pickNames(hrids);
+      absorbNames(catalog.extractOfficialItemNameCatalog([window.i18next, window.i18n, window.mwi?.lang]).names);
+      if (cachedCatalogCount >= 50 || allFound(hrids)) return pickNames(hrids);
+      const visitedMaps = new Set();
+      const locales = ["zh", "zh-CN", "zh_CN", "zh-Hans"];
       find((fiber) => {
         const props = [fiber.memoizedProps, fiber.pendingProps, fiber.memoizedState,
           fiber.stateNode?.state, fiber.stateNode?.props, fiber.stateNode];
-        merge(catalog.extractOfficialItemNameCatalog(props).names);
-        for (const propsValue of props) {
-          const i18n = propsValue?.i18n;
-          if (!i18n) continue;
-          for (const locale of ["zh", "zh-CN", "zh_CN", "zh-Hans"]) {
-            const resources = i18n.getResourceBundle?.(locale, "translation") ||
-              i18n.services?.resourceStore?.data?.[locale]?.translation ||
-              i18n.store?.data?.[locale]?.translation || i18n.options?.resources?.[locale]?.translation;
-            for (const hrid of hrids) {
-              const value = resources?.itemNames?.[hrid];
-              if (typeof value === "string" && /[\u3400-\u9fff]/.test(value)) names[hrid] = value.slice(0, 160);
+        const freshProps = [];
+        for (let i = 0; i < props.length; i++) {
+          const item = props[i];
+          if (item && typeof item === "object" && !visitedMaps.has(item)) {
+            visitedMaps.add(item);
+            freshProps.push(item);
+          }
+        }
+        let added = 0;
+        if (freshProps.length) {
+          const extracted = catalog.extractOfficialItemNameCatalog(freshProps);
+          if (extracted.valid) added += absorbNames(extracted.names);
+          for (let i = 0; i < freshProps.length; i++) {
+            const i18n = freshProps[i].i18n;
+            if (!i18n || typeof i18n !== "object" || visitedMaps.has(i18n)) continue;
+            visitedMaps.add(i18n);
+            for (let j = 0; j < locales.length; j++) {
+              const locale = locales[j];
+              const resources = i18n.getResourceBundle?.(locale, "translation") ||
+                i18n.services?.resourceStore?.data?.[locale]?.translation ||
+                i18n.store?.data?.[locale]?.translation || i18n.options?.resources?.[locale]?.translation;
+              const itemNames = resources?.itemNames;
+              if (itemNames && typeof itemNames === "object" && !visitedMaps.has(itemNames)) {
+                visitedMaps.add(itemNames);
+                added += absorbNames(itemNames);
+              }
             }
           }
         }
-        return Object.keys(names).length === hrids.length ? names : null;
+        return added > 0 ? true : null;
       });
-      if (Object.keys(names).length < hrids.length) {
+      if (!allFound(hrids) && cachedCatalogCount < 50 && !webpackDone) {
         if (!lastWebpackRead || Date.now() - lastWebpackRead > 60000) {
           lastWebpackRead = Date.now();
-          webpackNames = catalog.extractWebpackItemNameCatalog(window).names;
+          const extracted = catalog.extractWebpackItemNameCatalog(window);
+          if (extracted.valid && absorbNames(extracted.names) > 0) webpackDone = true;
         }
-        merge(webpackNames);
       }
-      return names;
+      return pickNames(hrids);
     }
     window.document.addEventListener(options.requestEvent, event => {
       let request; try { request = JSON.parse(event.detail); } catch (_) { return; }
@@ -1521,10 +1817,7 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
         if (request.action === "ping") accepted = true;
         else if (request.action === "asset-state") {
           // One controller read keeps items, orders and rooms in the same observation.
-          const state = find((fiber) => {
-            const value = fiber.stateNode?.state;
-            return value?.character?.id && !value.isLoading && !value.isFullDisconnected && value.characterItemMap ? value : null;
-          }, false);
+          const state = getControllerState();
           if (state) {
             const rows = value => value == null ? null : value instanceof Map ? [...value.entries()] : Object.entries(value);
             const pick = (value, keys) => Object.fromEntries(keys.filter(key => value?.[key] === null ||
@@ -1564,14 +1857,28 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
       window.document.dispatchEvent(new CustomEvent(options.responseEvent, { detail: JSON.stringify({ requestId: request.requestId, accepted, error: accepted ? "" : error, assetState, names }) }));
     });
   }
-  let sequence = 0;
+  let sequence = 0, listening = false;
+  const pendingRequests = new Map();
+  function onResponse(event) {
+    let value;
+    try { value = JSON.parse(event.detail); } catch (_) { return; }
+    const finish = value && typeof value.requestId === "string" ? pendingRequests.get(value.requestId) : null;
+    if (finish) finish(value);
+  }
   function request(payload, timeoutMs = 1500) {
+    if (!listening) {
+      root.document.addEventListener(responseEvent, onResponse);
+      listening = true;
+    }
     const requestId = `assets:${Date.now()}:${++sequence}`;
     return new Promise(resolve => {
       let timer;
-      const finish = value => { root.clearTimeout(timer); root.document.removeEventListener(responseEvent, receive); resolve(value); };
-      const receive = event => { try { const value = JSON.parse(event.detail); if (value.requestId === requestId) finish(value); } catch (_) {} };
-      root.document.addEventListener(responseEvent, receive);
+      const finish = value => {
+        if (!pendingRequests.delete(requestId)) return;
+        root.clearTimeout(timer);
+        resolve(value);
+      };
+      pendingRequests.set(requestId, finish);
       timer = root.setTimeout(() => finish({ accepted: false, error: "bridge_timeout" }), timeoutMs);
       root.document.dispatchEvent(new root.CustomEvent(requestEvent, { detail: JSON.stringify({ ...payload, requestId }) }));
     });
@@ -1591,20 +1898,13 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
 (function initItemUI(root) {
   "use strict";
   const app = (root.MWILayuAssetsPlugin = root.MWILayuAssetsPlugin || {});
-  const references = {
-    "金币": "/items/coin", "工匠茶": "/items/artisan_tea", "祝福茶": "/items/blessed_tea",
-    "贤者之镜": "/items/philosophers_mirror", "保护之镜": "/items/mirror_of_protection",
-    "暴饮之囊": "/items/guzzling_pouch", "机缘披风": "/items/chance_cape",
-    "星空强化器": "/items/celestial_enhancer", "神圣强化器": "/items/holy_enhancer",
-    "强化茶": "/items/enhancing_tea", "普通强化茶": "/items/enhancing_tea",
-    "超级强化茶": "/items/super_enhancing_tea", "究极强化茶": "/items/ultra_enhancing_tea"
-  };
+  const validItemRe = /^\/items\/[a-z0-9_]+$/;
   function icon(itemHrid, spriteBase) {
     const svg = root.document.createElementNS("http://www.w3.org/2000/svg", "svg");
     svg.classList.add("mwi-assets-item-icon"); svg.setAttribute("viewBox", "0 0 50 50");
     svg.setAttribute("aria-hidden", "true"); svg.setAttribute("focusable", "false");
     svg.dataset.itemHrid = itemHrid;
-    if (spriteBase && /^\/items\/[a-z0-9_]+$/.test(itemHrid)) {
+    if (spriteBase && validItemRe.test(itemHrid)) {
       const use = root.document.createElementNS(svg.namespaceURI, "use");
       use.setAttribute("href", `${spriteBase}#${itemHrid.slice(7)}`); svg.append(use);
     } else {
@@ -1623,72 +1923,42 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
     el.append(icon(item.itemHrid, spriteBase), name); el.title = label;
     return el;
   }
-  const choices = new WeakMap();
-  function refreshChoices(container) {
-    for (const select of container.querySelectorAll("select")) choices.get(select)?.update();
-  }
-  // Decorate actual item mentions in explanatory copy; leave editable fields and native SVGs alone.
-  function decorate(container, spriteBase, names = {}) {
-    const catalog = new Map(Object.entries(references));
-    for (const [hrid, name] of Object.entries(names)) if (/^\/items\/[a-z0-9_]+$/.test(hrid) && name) catalog.set(name, hrid);
-    for (const el of container.querySelectorAll(".mwi-assets-item-label")) {
-      const current = el.querySelector(".mwi-assets-item-icon");
-      const desired = spriteBase ? `${spriteBase}#${el.dataset.itemHrid.slice(7)}` : null;
-      if (desired && current?.querySelector("use")?.getAttribute("href") !== desired) current?.replaceWith(icon(el.dataset.itemHrid, spriteBase));
-    }
-    const labels = [...catalog.keys()].sort((a, b) => b.length - a.length);
-    const pattern = new RegExp(labels.map(text => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|"), "g");
-    const walker = root.document.createTreeWalker(container, root.NodeFilter.SHOW_TEXT);
-    const texts = [];
-    while (walker.nextNode()) if (!walker.currentNode.parentElement.closest(".mwi-assets-item-label,select,textarea,input,svg,script,style")) texts.push(walker.currentNode);
-    for (const text of texts) {
-      const value = text.textContent; const matches = [...value.matchAll(pattern)]; if (!matches.length) continue;
-      const fragment = root.document.createDocumentFragment(); let offset = 0;
-      for (const match of matches) {
-        fragment.append(value.slice(offset, match.index), identity({ itemHrid: catalog.get(match[0]) }, spriteBase, match[0]));
-        offset = match.index + match[0].length;
-      }
-      fragment.append(value.slice(offset)); text.replaceWith(fragment);
-    }
-    // Native option popups cannot contain SVG. Keep the selected item's icon beside the select.
-    for (const select of container.querySelectorAll("select")) {
-      if (![...select.options].some(option => catalog.has(option.textContent))) continue;
-      let choice = choices.get(select);
-      if (!choice) {
-        const wrapper = root.document.createElement("span"); wrapper.className = "mwi-assets-item-choice";
-        select.before(wrapper); wrapper.append(select);
-        choice = { wrapper }; choices.set(select, choice);
-        select.addEventListener("change", () => choice.update());
-      }
-      choice.update = () => {
-        choice.wrapper.querySelector("svg")?.remove();
-        const hrid = catalog.get(select.selectedOptions[0]?.textContent);
-        if (hrid) choice.wrapper.prepend(icon(hrid, spriteBase));
-      };
-      choice.update();
-    }
-  }
-  app.itemUI = Object.freeze({ icon, identity, decorate, refreshChoices, references });
+  app.itemUI = Object.freeze({ icon, identity });
 })(globalThis);
 
 
 // ---- source/ui/sidebar-integration.js ----
+// Generated from the planning assistant's control/shared/sidebar-integration.js by scripts/sync-plugin-shared-modules.mjs.
 (function initSidebarIntegration(root) {
   "use strict";
 
   const app = (root.MWILayuAssetsPlugin = root.MWILayuAssetsPlugin || {});
   const SIDEBAR_LABELS = Object.freeze({
     zh: Object.freeze(["库存", "装备", "技能", "房屋", "配装", "收获"]),
-    en: Object.freeze(["Inventory", "Equipment", "Skills", "House", "Loadout", "Loadouts", "Harvest", "Gathering"])
+    en: Object.freeze([
+      "Inventory",
+      "Equipment",
+      "Skills",
+      "House",
+      "Loadout",
+      "Loadouts",
+      "Harvest",
+      "Gathering",
+    ]),
   });
   const EXPECTED_LABELS = new Set([...SIDEBAR_LABELS.zh, ...SIDEBAR_LABELS.en]);
   const SIDEBAR_ACTIVATION_EVENT = "mwi:sidebar-plugin-activated";
+  const SIDEBAR_ANCHOR_SELECTOR =
+    '[class*="tabPanelsContainer"], [role="tablist"], .MuiTabs-flexContainer, [class*="TabsComponent_"]';
 
   function createActivationCoordinator(options = {}) {
     const eventTarget = options.eventTarget;
     const CustomEventConstructor = options.CustomEvent;
     const owner = String(options.owner || "").trim();
-    const onDeactivate = typeof options.onDeactivate === "function" ? options.onDeactivate : () => {};
+    const onDeactivate =
+      typeof options.onDeactivate === "function"
+        ? options.onDeactivate
+        : () => {};
     let started = false;
 
     function handleActivation(event) {
@@ -1698,7 +1968,8 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
 
     function start() {
       if (started) return true;
-      if (!owner || typeof eventTarget?.addEventListener !== "function") return false;
+      if (!owner || typeof eventTarget?.addEventListener !== "function")
+        return false;
       eventTarget.addEventListener(SIDEBAR_ACTIVATION_EVENT, handleActivation);
       started = true;
       return true;
@@ -1706,16 +1977,25 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
 
     function announce() {
       if (!started) start();
-      if (!started || typeof eventTarget?.dispatchEvent !== "function" || typeof CustomEventConstructor !== "function") {
+      if (
+        !started ||
+        typeof eventTarget?.dispatchEvent !== "function" ||
+        typeof CustomEventConstructor !== "function"
+      ) {
         return false;
       }
-      eventTarget.dispatchEvent(new CustomEventConstructor(SIDEBAR_ACTIVATION_EVENT, { detail: owner }));
+      eventTarget.dispatchEvent(
+        new CustomEventConstructor(SIDEBAR_ACTIVATION_EVENT, { detail: owner }),
+      );
       return true;
     }
 
     function destroy() {
       if (!started) return;
-      eventTarget.removeEventListener(SIDEBAR_ACTIVATION_EVENT, handleActivation);
+      eventTarget.removeEventListener(
+        SIDEBAR_ACTIVATION_EVENT,
+        handleActivation,
+      );
       started = false;
     }
 
@@ -1727,14 +2007,14 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
       eventTarget: windowRef?.document,
       CustomEvent: windowRef?.CustomEvent,
       owner,
-      onDeactivate
+      onDeactivate,
     });
     coordinator.start();
     return coordinator;
   }
 
   function normalizedLabel(element) {
-    return String(element?.innerText || element?.textContent || "")
+    return String(element?.textContent || element?.innerText || "")
       .replaceAll("\n", "")
       .trim();
   }
@@ -1753,46 +2033,127 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
     let branch = tabBar;
     for (let depth = 0; depth < 12; depth += 1) {
       const parent = branch?.parentElement;
-      if (!parent || /^(BODY|HTML|MAIN)$/.test(parent.tagName || "")) return null;
+      if (!parent || /^(BODY|HTML|MAIN)$/.test(parent.tagName || ""))
+        return null;
       if (/tabPanelsContainer/.test(String(parent.className))) return null;
-      const hosts = Array.from(parent.children || []).filter(
-        (node) => node !== branch && /tabPanelsContainer/.test(String(node.className))
-      );
-      if (hosts.length) return hosts.length === 1 ? hosts[0] : null;
+      let match = null;
+      let count = 0;
+      const children = parent.children;
+      if (children) {
+        for (let i = 0; i < children.length; i += 1) {
+          const node = children[i];
+          if (
+            node !== branch &&
+            /tabPanelsContainer/.test(String(node.className))
+          ) {
+            match = node;
+            count += 1;
+            if (count > 1) return null;
+          }
+        }
+      }
+      if (count === 1) return match;
       branch = parent;
     }
     return null;
   }
 
-  function findSidebarIntegration(documentRef, preferredLanguage) {
-    if (!documentRef || typeof documentRef.getElementsByTagName !== "function") return null;
-    let best = null;
-    for (const candidate of Array.from(documentRef.getElementsByTagName("*"))) {
-      const children = Array.from(candidate.children || []);
-      if (children.length < 4) continue;
-      const recognized = children
-        .map((element) => ({ element, label: normalizedLabel(element) }))
-        .filter((tab) => EXPECTED_LABELS.has(tab.label));
-      if (recognized.length < 4) continue;
-      const detectedLanguage = sidebarLocale(recognized.map((tab) => tab.label));
-      const prototypeLabels = (detectedLanguage || preferredLanguage) === "en"
+  function evaluateSidebarCandidate(candidate, preferredLanguage) {
+    const children = candidate?.children;
+    if (!children || children.length < 4) return null;
+    const recognized = [];
+    for (let i = 0; i < children.length; i += 1) {
+      const element = children[i];
+      const label = normalizedLabel(element);
+      if (EXPECTED_LABELS.has(label)) recognized.push({ element, label });
+    }
+    if (recognized.length < 4) return null;
+    const detectedLanguage = sidebarLocale(recognized.map((tab) => tab.label));
+    const prototypeLabels =
+      (detectedLanguage || preferredLanguage) === "en"
         ? ["Inventory", "库存"]
         : ["库存", "Inventory"];
-      const prototype = recognized.find((tab) => prototypeLabels.includes(tab.label)) || recognized[0];
-      const panelHost = findPanelHost(candidate);
-      if (!panelHost) continue;
-      const rect = typeof candidate.getBoundingClientRect === "function"
+    const prototype =
+      recognized.find((tab) => prototypeLabels.includes(tab.label)) ||
+      recognized[0];
+    const panelHost = findPanelHost(candidate);
+    if (!panelHost) return null;
+    const rect =
+      typeof candidate.getBoundingClientRect === "function"
         ? candidate.getBoundingClientRect()
         : { width: 0, height: 0 };
-      const visible = candidate.isConnected !== false && rect.width > 0 && rect.height > 0;
-      const integration = {
-        tabBar: candidate,
-        tabPrototype: prototype.element,
-        panelHost,
-        detectedLanguage,
-        score: (visible ? 1000 : 0) + recognized.length
-      };
-      if (!best || integration.score > best.score) best = integration;
+    const visible =
+      candidate.isConnected !== false && rect.width > 0 && rect.height > 0;
+    return {
+      tabBar: candidate,
+      tabPrototype: prototype.element,
+      panelHost,
+      detectedLanguage,
+      score: (visible ? 1000 : 0) + recognized.length,
+    };
+  }
+
+  function findSidebarIntegration(documentRef, preferredLanguage) {
+    if (
+      !documentRef ||
+      (typeof documentRef.querySelectorAll !== "function" &&
+        typeof documentRef.getElementsByTagName !== "function")
+    ) {
+      return null;
+    }
+    let best = null;
+    const seen = new Set();
+    const consider = (candidate) => {
+      if (!candidate || seen.has(candidate)) return;
+      seen.add(candidate);
+      const integration = evaluateSidebarCandidate(
+        candidate,
+        preferredLanguage,
+      );
+      if (integration && (!best || integration.score > best.score))
+        best = integration;
+    };
+
+    if (typeof documentRef.querySelectorAll === "function") {
+      const anchors = documentRef.querySelectorAll(SIDEBAR_ANCHOR_SELECTOR);
+      for (let i = 0; i < anchors.length; i += 1) {
+        const anchor = anchors[i];
+        consider(anchor);
+        if (
+          /tabPanelsContainer/.test(String(anchor.className)) &&
+          anchor.parentElement
+        ) {
+          const siblings = anchor.parentElement.children;
+          if (siblings) {
+            for (let j = 0; j < siblings.length; j += 1) {
+              const sibling = siblings[j];
+              if (sibling === anchor) continue;
+              consider(sibling);
+              if (typeof sibling.getElementsByTagName === "function") {
+                const subNodes = sibling.getElementsByTagName("*");
+                for (let k = 0; k < subNodes.length; k += 1)
+                  consider(subNodes[k]);
+              }
+            }
+          }
+        } else if (
+          (!anchor.children || anchor.children.length < 4) &&
+          typeof anchor.getElementsByTagName === "function"
+        ) {
+          const subNodes = anchor.getElementsByTagName("*");
+          for (let k = 0; k < subNodes.length; k += 1) consider(subNodes[k]);
+        }
+      }
+      if (best) return best;
+    }
+
+    if (typeof documentRef.getElementsByTagName === "function") {
+      const all = documentRef.getElementsByTagName("*");
+      for (let i = 0; i < all.length; i += 1) {
+        const candidate = all[i];
+        if (!candidate?.children || candidate.children.length < 4) continue;
+        consider(candidate);
+      }
     }
     return best;
   }
@@ -1800,10 +2161,12 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
   // cloneNode copies our markers into foreign tabs. A foreign identity always
   // wins; this plugin's existing tabs and panel roots have no ID.
   function hasForeignIdentity(node) {
-    return Boolean(node?.id ||
+    return Boolean(
+      node?.id ||
       node?.dataset?.mwitoolsCharacterTab === "true" ||
       node?.dataset?.mwiCreditTab === "true" ||
-      node?.hasAttribute?.("data-mooncake-enhancement-tab-button"));
+      node?.hasAttribute?.("data-mooncake-enhancement-tab-button"),
+    );
   }
 
   function isOwnedTab(node) {
@@ -1811,43 +2174,81 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
   }
 
   function isOwnedPanel(node) {
-    return Boolean(node?.classList?.contains?.("mwi-git-panel") && !hasForeignIdentity(node));
+    return Boolean(
+      node?.classList?.contains?.("mwi-git-panel") && !hasForeignIdentity(node),
+    );
   }
 
-  function suppressStaleMounts(found, currentTab, currentPanel, ownsTab = isOwnedTab, ownsPanel = isOwnedPanel) {
+  function suppressStaleMounts(
+    found,
+    currentTab,
+    currentPanel,
+    ownsTab = isOwnedTab,
+    ownsPanel = isOwnedPanel,
+  ) {
     let staleTabWasSelected = false;
-    for (const candidate of Array.from(found?.tabBar?.children || [])) {
-      if (candidate === currentTab || !ownsTab(candidate)) continue;
-      if (candidate.dataset.mwiGitSuperseded === "true" && candidate.hidden) continue;
-      staleTabWasSelected ||= !candidate.hidden && (candidate.classList?.contains?.("Mui-selected") ||
-        candidate.getAttribute?.("aria-selected") === "true");
-      candidate.classList?.remove?.("Mui-selected");
-      candidate.setAttribute?.("aria-selected", "false");
-      candidate.setAttribute?.("aria-hidden", "true");
-      candidate.setAttribute?.("tabindex", "-1");
-      candidate.dataset.mwiGitSuperseded = "true";
-      candidate.hidden = true;
+    const tabChildren = found?.tabBar?.children;
+    if (tabChildren) {
+      for (let i = 0; i < tabChildren.length; i += 1) {
+        const candidate = tabChildren[i];
+        if (candidate === currentTab || !ownsTab(candidate)) continue;
+        if (candidate.dataset.mwiGitSuperseded === "true" && candidate.hidden)
+          continue;
+        staleTabWasSelected ||=
+          !candidate.hidden &&
+          (candidate.classList?.contains?.("Mui-selected") ||
+            candidate.getAttribute?.("aria-selected") === "true");
+        candidate.classList?.remove?.("Mui-selected");
+        candidate.setAttribute?.("aria-selected", "false");
+        candidate.setAttribute?.("aria-hidden", "true");
+        candidate.setAttribute?.("tabindex", "-1");
+        candidate.dataset.mwiGitSuperseded = "true";
+        candidate.hidden = true;
+      }
     }
-    for (const candidate of Array.from(found?.panelHost?.children || [])) {
-      if (candidate === currentPanel || !ownsPanel(candidate)) continue;
-      if (candidate.dataset.mwiGitSuperseded === "true" && candidate.hidden) continue;
-      candidate.setAttribute?.("aria-hidden", "true");
-      candidate.dataset.mwiGitSuperseded = "true";
-      candidate.hidden = true;
+    const panelChildren = found?.panelHost?.children;
+    if (panelChildren) {
+      for (let i = 0; i < panelChildren.length; i += 1) {
+        const candidate = panelChildren[i];
+        if (candidate === currentPanel || !ownsPanel(candidate)) continue;
+        if (candidate.dataset.mwiGitSuperseded === "true" && candidate.hidden)
+          continue;
+        candidate.setAttribute?.("aria-hidden", "true");
+        candidate.dataset.mwiGitSuperseded = "true";
+        candidate.hidden = true;
+      }
     }
     return staleTabWasSelected;
   }
 
-  function hasVisibleStaleMounts(found, currentTab, currentPanel, ownsTab = isOwnedTab, ownsPanel = isOwnedPanel) {
-    const staleTab = Array.from(found?.tabBar?.children || []).some(
-      (candidate) => candidate !== currentTab && ownsTab(candidate) && !candidate.hidden
-    );
-    if (staleTab) return true;
-    return Array.from(found?.panelHost?.children || []).some(
-      (candidate) => candidate !== currentPanel &&
-        ownsPanel(candidate) &&
-        !candidate.hidden
-    );
+  function hasVisibleStaleMounts(
+    found,
+    currentTab,
+    currentPanel,
+    ownsTab = isOwnedTab,
+    ownsPanel = isOwnedPanel,
+  ) {
+    const tabChildren = found?.tabBar?.children;
+    if (tabChildren) {
+      for (let i = 0; i < tabChildren.length; i += 1) {
+        const candidate = tabChildren[i];
+        if (candidate !== currentTab && ownsTab(candidate) && !candidate.hidden)
+          return true;
+      }
+    }
+    const panelChildren = found?.panelHost?.children;
+    if (panelChildren) {
+      for (let i = 0; i < panelChildren.length; i += 1) {
+        const candidate = panelChildren[i];
+        if (
+          candidate !== currentPanel &&
+          ownsPanel(candidate) &&
+          !candidate.hidden
+        )
+          return true;
+      }
+    }
+    return false;
   }
 
   function createController(options) {
@@ -1865,40 +2266,77 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
     let destroyed = false;
     let started = false;
     let interval = null;
-    let scannedAt = -Infinity;
     let observedRoot = null;
-    const activationCoordinator = createDocumentActivationCoordinator(root, options.owner || app.config.appId, hide);
+    let observedTabBar = null;
+    let observedPanelHost = null;
+    let observedPanelEl = null;
+    const activationCoordinator = createDocumentActivationCoordinator(
+      root,
+      options.owner || app.config.appId,
+      hide,
+    );
 
     function isPrimaryAction(event) {
-      return !(event.button > 0 || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey);
+      return !(
+        event.button > 0 ||
+        event.ctrlKey ||
+        event.metaKey ||
+        event.altKey ||
+        event.shiftKey
+      );
     }
 
     function isAvailable(candidate) {
-      return candidate?.matches?.('button,[role="tab"]') &&
+      return (
+        candidate?.matches?.('button,[role="tab"]') &&
         !candidate.closest('[hidden],[inert],[aria-hidden="true"]') &&
-        !candidate.disabled && candidate.getAttribute("aria-disabled") !== "true" &&
-        candidate.getClientRects().length > 0;
+        !candidate.disabled &&
+        candidate.getAttribute("aria-disabled") !== "true" &&
+        candidate.getClientRects().length > 0
+      );
     }
 
     // Release native content before another plugin stops a click at document
     // capture or the target. This also handles keyboard-generated clicks.
     function leaveForOtherTab(event) {
-      if (!isPrimaryAction(event)) return;
-      const target = event.target?.nodeType === 1 ? event.target : event.target?.parentElement;
-      const clicked = Array.from(integration?.tabBar.children || []).find((node) => node.contains(target));
-      if (clicked && clicked !== tab && isAvailable(clicked)) hide();
+      if (!active || !isPrimaryAction(event)) return;
+      const target =
+        event.target?.nodeType === 1
+          ? event.target
+          : event.target?.parentElement;
+      const children = integration?.tabBar?.children;
+      if (!children) return;
+      for (let i = 0; i < children.length; i += 1) {
+        const node = children[i];
+        if (node.contains(target)) {
+          if (node !== tab && isAvailable(node)) hide();
+          return;
+        }
+      }
     }
 
     function isSelected(node) {
-      return node?.getAttribute("aria-selected") === "true" || node?.classList.contains("Mui-selected");
+      return (
+        node?.getAttribute("aria-selected") === "true" ||
+        node?.classList.contains("Mui-selected")
+      );
     }
 
     function otherSelected(bar) {
-      return Array.from(bar?.children || []).some((node) => node !== tab && !node.hidden && isSelected(node));
+      const children = bar?.children;
+      if (!children) return false;
+      for (let i = 0; i < children.length; i += 1) {
+        const node = children[i];
+        if (node !== tab && !node.hidden && isSelected(node)) return true;
+      }
+      return false;
     }
 
     function ownsSelection() {
-      return tab?.getAttribute("aria-selected") === "true" && tab.classList.contains("Mui-selected");
+      return (
+        tab?.getAttribute("aria-selected") === "true" &&
+        tab.classList.contains("Mui-selected")
+      );
     }
 
     function captureSiblings() {
@@ -1909,10 +2347,11 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
         hiddenNodes.delete(node);
       }
       for (const node of siblings) {
-        if (node === panel.element || hiddenNodes.has(node) || !node.style) continue;
+        if (node === panel.element || hiddenNodes.has(node) || !node.style)
+          continue;
         hiddenNodes.set(node, {
           value: node.style.getPropertyValue("display"),
-          priority: node.style.getPropertyPriority("display")
+          priority: node.style.getPropertyPriority("display"),
         });
         node.style.setProperty("display", "none", "important");
       }
@@ -1920,14 +2359,19 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
 
     function restoreDisplay(node, previous) {
       // Do not overwrite a later visibility decision made by another plugin.
-      if (node.style.getPropertyValue("display") !== "none" ||
-        node.style.getPropertyPriority("display") !== "important") return;
-      if (previous.value) node.style.setProperty("display", previous.value, previous.priority);
+      if (
+        node.style.getPropertyValue("display") !== "none" ||
+        node.style.getPropertyPriority("display") !== "important"
+      )
+        return;
+      if (previous.value)
+        node.style.setProperty("display", previous.value, previous.priority);
       else node.style.removeProperty("display");
     }
 
     function restoreHiddenNodes() {
-      for (const [node, previous] of hiddenNodes) restoreDisplay(node, previous);
+      for (const [node, previous] of hiddenNodes)
+        restoreDisplay(node, previous);
       hiddenNodes.clear();
     }
 
@@ -1941,7 +2385,8 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
       // Keep the same content, scroll and drafts after a delayed visibility write.
       for (const node of [integration.panelHost, panel.element]) {
         if (node.hidden) node.hidden = false;
-        if (node.style.getPropertyValue("display") === "none") node.style.removeProperty("display");
+        if (node.style.getPropertyValue("display") === "none")
+          node.style.removeProperty("display");
       }
       return true;
     }
@@ -1957,14 +2402,19 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
     }
 
     function show(resume = false) {
-      if (!integration || !tab?.isConnected || !panel.isNativeMounted()) return false;
+      if (!integration || !tab?.isConnected || !panel.isNativeMounted())
+        return false;
       if (active && sync()) return true;
       activationCoordinator.announce();
       hide();
       captureSiblings();
-      for (const nativeTab of Array.from(integration.tabBar.children || [])) {
-        nativeTab.classList.remove("Mui-selected");
-        nativeTab.setAttribute("aria-selected", "false");
+      const nativeTabs = integration.tabBar.children;
+      if (nativeTabs) {
+        for (let i = 0; i < nativeTabs.length; i += 1) {
+          const nativeTab = nativeTabs[i];
+          nativeTab.classList.remove("Mui-selected");
+          nativeTab.setAttribute("aria-selected", "false");
+        }
       }
       tab.classList.add("Mui-selected");
       tab.setAttribute("aria-selected", "true");
@@ -1990,33 +2440,53 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
         tab.parentElement === found.tabBar &&
         panel.isNativeMounted() &&
         panel.element.isConnected &&
-        panel.element.parentElement === found.panelHost
+        panel.element.parentElement === found.panelHost,
       );
     }
 
     function ensure() {
       if (destroyed) return false;
-      if (active && (otherSelected(integration?.tabBar) || (tab?.isConnected && !ownsSelection()))) hide();
-      const now = Date.now();
-      const valid = integration?.tabBar.isConnected && integration.panelHost.isConnected &&
+      if (
+        active &&
+        (otherSelected(integration?.tabBar) ||
+          (tab?.isConnected && !ownsSelection()))
+      )
+        hide();
+      const valid = Boolean(
+        integration?.tabBar.isConnected &&
+        integration.panelHost.isConnected &&
         integration.tabPrototype.parentElement === integration.tabBar &&
         findPanelHost(integration.tabBar) === integration.panelHost &&
-        integration.tabBar.getBoundingClientRect().width > 0;
-      const found = valid && now - scannedAt < 30000 ? integration : findSidebarIntegration(root.document, i18n.language);
-      if (found !== integration || !valid || now - scannedAt >= 30000) scannedAt = now;
+        integration.tabBar.getBoundingClientRect().width > 0,
+      );
+      const found = valid
+        ? integration
+        : findSidebarIntegration(root.document, i18n.language);
       if (!found) return false;
       watch(found);
-      const staleTabWasSelected = suppressStaleMounts(found, tab, panel.element, ownsTab, ownsPanel);
+      const staleTabWasSelected = suppressStaleMounts(
+        found,
+        tab,
+        panel.element,
+        ownsTab,
+        ownsPanel,
+      );
       if (mountedIn(found)) {
-        if (tab.textContent !== i18n.t("sidebar")) tab.textContent = i18n.t("sidebar");
+        if (tab.textContent !== i18n.t("sidebar"))
+          tab.textContent = i18n.t("sidebar");
         panel.disableFallback();
         if (staleTabWasSelected && !otherSelected(found.tabBar)) show();
         else if (active) sync();
         return true;
       }
       const resume = active;
-      const reopen = (resume || staleTabWasSelected) && !otherSelected(found.tabBar);
-      if (tab?.isConnected && tab.parentElement === found.tabBar && ownsTab(tab)) {
+      const reopen =
+        (resume || staleTabWasSelected) && !otherSelected(found.tabBar);
+      if (
+        tab?.isConnected &&
+        tab.parentElement === found.tabBar &&
+        ownsTab(tab)
+      ) {
         // MWITools may anchor P/L to Invite, so panel replacement must not move
         // or recreate the tab. Its document listeners retain this exact node.
         hide();
@@ -2061,30 +2531,104 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
       }, 75);
     }
 
+    function isStrictlyInsidePanel(node) {
+      return Boolean(
+        panel?.element &&
+        node &&
+        node !== panel.element &&
+        panel.element.contains?.(node),
+      );
+    }
+
     function relevantMutation(records) {
-      if (!integration || !mountedIn(integration) ||
-        hasVisibleStaleMounts(integration, tab, panel.element, ownsTab, ownsPanel)) return true;
-      return active && records.some(({ target }) => {
-        const node = target.nodeType === 1 ? target : target.parentElement;
-        return node === panel.element || node === integration.panelHost || node === integration.tabBar ||
-          node === tab || integration.tabBar.contains(node) || node?.contains(integration.tabBar);
-      });
+      if (integration && mountedIn(integration) && records?.length) {
+        let allInsidePanel = true;
+        for (let i = 0; i < records.length; i += 1) {
+          const target = records[i].target;
+          const node = target?.nodeType === 1 ? target : target?.parentElement;
+          if (!isStrictlyInsidePanel(node)) {
+            allInsidePanel = false;
+            break;
+          }
+        }
+        if (allInsidePanel) return false;
+      }
+      if (
+        !integration ||
+        !mountedIn(integration) ||
+        hasVisibleStaleMounts(
+          integration,
+          tab,
+          panel.element,
+          ownsTab,
+          ownsPanel,
+        )
+      )
+        return true;
+      if (!active || !records?.length) return false;
+      for (let i = 0; i < records.length; i += 1) {
+        const target = records[i].target;
+        const node = target?.nodeType === 1 ? target : target?.parentElement;
+        if (!node || isStrictlyInsidePanel(node)) continue;
+        if (
+          node === panel.element ||
+          node === integration.panelHost ||
+          node === integration.tabBar ||
+          node === tab ||
+          integration.tabBar.contains(node) ||
+          node.contains?.(integration.tabBar)
+        ) {
+          return true;
+        }
+      }
+      return false;
     }
 
     let reconciling = false;
     function watch(found) {
       if (!observer || reconciling) return;
-      const localRoot = found?.panelHost.parentElement;
-      if (observedRoot === localRoot) return;
-      observedRoot = localRoot;
+      const nextRoot = root.document.documentElement || root.document;
+      const nextTabBar = found?.tabBar || null;
+      const nextPanelHost = found?.panelHost || null;
+      const nextPanelEl = panel?.element || null;
+      if (
+        observedRoot === nextRoot &&
+        observedTabBar === nextTabBar &&
+        observedPanelHost === nextPanelHost &&
+        observedPanelEl === nextPanelEl
+      ) {
+        return;
+      }
+      observedRoot = nextRoot;
+      observedTabBar = nextTabBar;
+      observedPanelHost = nextPanelHost;
+      observedPanelEl = nextPanelEl;
       observer.disconnect();
       // Global child-list observation catches a replaced sidebar; attribute
-      // observation stays within the sidebar instead of the full game DOM.
-      observer.observe(root.document.documentElement || root.document, { childList: true, subtree: true });
-      if (localRoot) observer.observe(localRoot, {
-        childList: true, subtree: true, attributes: true,
-        attributeFilter: ["hidden", "style", "class", "aria-selected"]
-      });
+      // observation stays scoped to tabBar, panelHost, and panel.element (no panel subtree).
+      if (nextRoot)
+        observer.observe(nextRoot, { childList: true, subtree: true });
+      if (nextTabBar) {
+        observer.observe(nextTabBar, {
+          childList: true,
+          subtree: true,
+          attributes: true,
+          attributeFilter: ["hidden", "style", "class", "aria-selected"],
+        });
+      }
+      if (nextPanelHost) {
+        observer.observe(nextPanelHost, {
+          childList: true,
+          attributes: true,
+          attributeFilter: ["hidden", "style", "class"],
+        });
+      }
+      if (nextPanelEl) {
+        observer.observe(nextPanelEl, {
+          attributes: true,
+          attributeFilter: ["hidden", "style", "class"],
+        });
+      }
     }
 
     function start() {
@@ -2103,10 +2647,14 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
           // Reconcile before paint; do not observe the display writes we own.
           observer.disconnect();
           reconciling = true;
-          try { ensure(); }
-          finally {
+          try {
+            ensure();
+          } finally {
             reconciling = false;
             observedRoot = null;
+            observedTabBar = null;
+            observedPanelHost = null;
+            observedPanelEl = null;
             if (!destroyed) watch(integration);
           }
         });
@@ -2132,6 +2680,10 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
       if (scheduled) root.clearTimeout(scheduled);
       observer?.disconnect();
       observer = null;
+      observedRoot = null;
+      observedTabBar = null;
+      observedPanelHost = null;
+      observedPanelEl = null;
       activationCoordinator.destroy();
       root.removeEventListener?.("click", leaveForOtherTab, true);
       root.removeEventListener?.("pageshow", scheduleEnsure);
@@ -2142,7 +2694,8 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
 
     function replacePanel(nextPanel) {
       if (destroyed || !nextPanel) return false;
-      const reopen = active && ownsSelection() && !otherSelected(integration?.tabBar);
+      const reopen =
+        active && ownsSelection() && !otherSelected(integration?.tabBar);
       hide();
       panel = nextPanel;
       const mounted = ensure();
@@ -2164,7 +2717,7 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
     hasVisibleStaleMounts,
     createActivationCoordinator,
     createDocumentActivationCoordinator,
-    createController
+    createController,
   });
 })(globalThis);
 
@@ -2479,6 +3032,8 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
     ["all", "全选类别", [...analysis.categoryIds]]
   ];
   const sameSet = (a, b) => a.length === b.length && a.every((v, i) => v === b[i]);
+  const sameNotes = (a, b) => a.length === b.length && a.every((n, i) => n.date === b[i].date && n.text === b[i].text && n.revision === b[i].revision);
+  const isClosedDbError = cause => cause?.name === "InvalidStateError" || /closing|closed/i.test(cause?.message || "");
 
   function create(onChange) {
     const d = root.document;
@@ -2570,19 +3125,48 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
       if (!notes.length) list.append(el("p", "尚无备注。"));
       controls();
     }
+    function resetDb(target = db) {
+      if (target && db === target) { try { db.close(); } catch (_) {} db = null; }
+      opening = null;
+    }
+    async function ensureDb() {
+      if (db) return db;
+      if (!opening) {
+        opening = analysis.open().then(value => {
+          const prev = value.onversionchange;
+          value.onversionchange = event => { prev?.(event); resetDb(value); };
+          value.onclose = () => resetDb(value);
+          return value;
+        }).catch(error => { opening = null; throw error; });
+      }
+      db = await opening;
+      return db;
+    }
     async function read() {
       if (!owner || stopped) return;
       const scope = owner, current = generation, requestId = ++readId;
+      let activeDb = null;
       try {
-        if (!db) { opening ||= analysis.open().catch(error => { opening = null; throw error; }); db = await opening; }
-        if (stopped) { db.close(); return; }
-        const data = await analysis.read(db, scope);
+        activeDb = await ensureDb();
+        if (stopped) { resetDb(activeDb); return; }
+        let data;
+        try { data = await analysis.read(activeDb, scope); }
+        catch (err) {
+          if (!isClosedDbError(err)) throw err;
+          resetDb(activeDb);
+          activeDb = await ensureDb();
+          if (stopped) { resetDb(activeDb); return; }
+          data = await analysis.read(activeDb, scope);
+        }
         if (current !== generation || requestId !== readId || stopped) return;
+        const changed = !ready || !sameSet(selected, data.categories) || !sameNotes(notes, data.notes);
         selected = data.categories; notes = data.notes; ready = true; retry.hidden = true;
         if (filterStatus.textContent.startsWith("分析设置读取失败")) filterStatus.textContent = "";
+        if (!changed) { controls(); return; }
         if (!dirty) loadDraft();
         paintNotes(); onChange(selected, notes);
       } catch (error) {
+        if (isClosedDbError(error)) resetDb(activeDb);
         if (current === generation && !stopped) { retry.hidden = false; filterStatus.textContent = `分析设置读取失败：${error.message}。可点击重试；资产记录仍可查看。`; controls(); }
       }
     }
@@ -2591,35 +3175,45 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
 
     async function choose(values) {
       const current = generation, scope = owner;
+      let activeDb = null;
       try {
         values = analysis.categories(values);
         if (!ready || busy || !scope) return;
         busy = true; controls();
-        const result = await analysis.saveCategories(db, scope, values);
+        activeDb = await ensureDb();
+        const result = await analysis.saveCategories(activeDb, scope, values);
         if (current !== generation || stopped) return;
         selected = result; filterStatus.textContent = ""; onChange(selected, notes); connection.announce();
-      } catch (error) { if (current === generation) filterStatus.textContent = `筛选未保存：${error.message}；原选择继续生效。`; }
+      } catch (error) {
+        if (isClosedDbError(error)) resetDb(activeDb);
+        if (current === generation) filterStatus.textContent = `筛选未保存：${error.message}；原选择继续生效。`;
+      }
       finally { if (current === generation) { busy = false; controls(); } }
     }
     async function write(value) {
       if (!ready || busy || !owner) return;
       const current = generation, scope = owner;
+      let activeDb = null;
       try {
         const target = analysis.date(day.value), clean = analysis.text(value);
         if (target !== editingDay) throw new Error("日期已变更，请先重新载入备注");
         if (value !== "" && !clean) throw new Error("请填写备注；删除已有备注请使用删除按钮");
         busy = true; controls();
-        const result = await analysis.saveNote(db, scope, target, clean, revision);
+        activeDb = await ensureDb();
+        const result = await analysis.saveNote(activeDb, scope, target, clean, revision);
         if (current !== generation || stopped) return;
         notes = notes.filter(n => n.date !== target); if (result) notes.push(result);
         notes.sort((a, b) => a.date.localeCompare(b.date));
         dirty = false; loadDraft(); paintNotes(); onChange(selected, notes);
         status.textContent = result ? "备注已保存。" : "备注已删除。"; connection.announce();
-      } catch (error) { if (current === generation) { dirty = true; status.textContent = `未保存：${error.message}`; await read(); } }
+      } catch (error) {
+        if (isClosedDbError(error)) resetDb(activeDb);
+        if (current === generation) { dirty = true; status.textContent = `未保存：${error.message}`; await read(); }
+      }
       finally { if (current === generation) { busy = false; controls(); } }
     }
     editor.onsubmit = event => { event.preventDefault(); if (!content.value.trim()) { status.textContent = "请填写备注；删除请使用删除按钮。"; return; } write(content.value); };
-    content.oninput = () => { dirty = true; controls(); };
+    content.oninput = () => { dirty = true; counter.textContent = `${content.value.length} / 500 · 未保存`; };
     day.onchange = () => {
       if (dirty) { day.value = editingDay; status.textContent = "请先保存当前草稿，或点击重新载入备注放弃草稿，再切换日期。"; return; }
       loadDraft(); status.textContent = "";
@@ -2627,13 +3221,18 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
     async function exportData() {
       if (!ready || busy || !owner) return;
       const current = generation, scope = owner;
+      let activeDb = null;
       try {
-        const data = await analysis.exportNotes(db, scope);
+        activeDb = await ensureDb();
+        const data = await analysis.exportNotes(activeDb, scope);
         if (current !== generation || stopped) return;
         const url = root.URL.createObjectURL(new Blob([JSON.stringify(data)], { type: "application/json" })), link = el("a");
-        link.href = url; link.download = `mwi-assets-notes-${scope.server}-${scope.characterId}-${history.dayKey(Date.now())}.json`; link.click(); root.setTimeout(() => root.URL.revokeObjectURL(url), 1000);
+        link.href = url; link.download = `mwi-assets-notes-${scope.server}-${scope.characterId}-${history.dayKey(Date.now())}.json`; link.click(); root.setTimeout(() => root.URL.revokeObjectURL(url), 30000);
         backupStatus.textContent = `已导出 ${data.notes.length} 条备注。`;
-      } catch (error) { if (current === generation) backupStatus.textContent = `导出失败：${error.message}`; }
+      } catch (error) {
+        if (isClosedDbError(error)) resetDb(activeDb);
+        if (current === generation) backupStatus.textContent = `导出失败：${error.message}`;
+      }
     }
     file.onchange = async () => {
       incoming = null; apply.hidden = true; const source = file.files[0], current = generation, scope = owner;
@@ -2649,17 +3248,23 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
     async function importData() {
       if (!incoming || !ready || busy || !owner) return;
       const current = generation, scope = owner;
+      let activeDb = null;
       try {
         busy = true; controls();
-        const result = await analysis.importNotes(db, scope, incoming);
+        activeDb = await ensureDb();
+        const result = await analysis.importNotes(activeDb, scope, incoming);
         if (current !== generation || stopped) return;
         incoming = null; apply.hidden = true; file.value = "";
         backupStatus.textContent = `新增 ${result.added} 条，保留已有 ${result.skipped} 条。`; await read(); connection.announce();
-      } catch (error) { if (current === generation) backupStatus.textContent = `导入失败，未写入备注：${error.message}`; }
+      } catch (error) {
+        if (isClosedDbError(error)) resetDb(activeDb);
+        if (current === generation) backupStatus.textContent = `导入失败，未写入备注：${error.message}`;
+      }
       finally { if (current === generation) { busy = false; controls(); } }
     }
     const connection = analysis.connect(read);
-    root.addEventListener("focus", read);
+    const onFocus = () => { if (!owner || stopped || notesPanel.hidden || lensBar.closest?.("[hidden]")) return; read(); };
+    root.addEventListener("focus", onFocus);
     controls();
     return { lensBar, filter, selection, feedback: filterFeedback, element, notesPanel, backup, update(value, base = "") {
       notesPanel.hidden = !value;
@@ -2670,7 +3275,7 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
       selected = [...analysis.categoryIds]; notes = []; incoming = null; apply.hidden = true; file.value = "";
       day.value = history.dayKey(Date.now()); status.textContent = backupStatus.textContent = filterStatus.textContent = "";
       loadDraft(); paintNotes(); read();
-    }, destroy() { stopped = true; generation++; connection.close(); root.removeEventListener("focus", read); db?.close(); } };
+    }, destroy() { stopped = true; generation++; owner = null; notes = []; incoming = null; connection.close(); root.removeEventListener("focus", onFocus); resetDb(db); } };
   }
   app.assetAnalysisUI = Object.freeze({ create });
 })(globalThis);
@@ -2681,10 +3286,23 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
   "use strict";
   const app = root.MWILayuAssetsPlugin, { core, history, analysis } = root.MWILayuAssets;
   const colors = { total: "#6ed6a6", ...app.styles.categoryColors };
-  const number = n => n == null ? "—" : n.toLocaleString("zh-CN", { maximumFractionDigits: 2 });
+  const numFormat = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 2 });
+  const tsFormat = new Intl.DateTimeFormat("zh-CN", { timeZone: "Asia/Shanghai", year: "numeric", month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
+  const hmFormat = new Intl.DateTimeFormat("zh-CN", { timeZone: "Asia/Shanghai", hour: "2-digit", minute: "2-digit", hour12: false });
+  const number = n => n == null ? "—" : numFormat.format(n);
   const signed = n => n == null ? "—" : `${n > 0 ? "+" : ""}${number(n)}`;
   const compact = n => { const a = Math.abs(n); return a >= 1e9 ? `${number(n / 1e9)}B` : a >= 1e6 ? `${number(n / 1e6)}M` : a >= 1e3 ? `${number(n / 1e3)}K` : number(n); };
-  const timestamp = at => new Date(at).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai" });
+  const timestamp = at => tsFormat.format(at);
+  function findYesterday(daily, current) {
+    if (!current || !daily?.length) return null;
+    const targetDay = history.dayNumber(current.at) - 1;
+    for (let i = daily.length - 1; i >= 0; i--) {
+      const d = history.dayNumber(daily[i].at);
+      if (d === targetDay) return daily[i];
+      if (d < targetDay) break;
+    }
+    return null;
+  }
   const hourlyRate = (amount, endAt, startAt) => {
     if (amount == null || !Number.isFinite(amount) || typeof endAt !== "number" || typeof startAt !== "number" || endAt <= startAt) return null;
     const rate = amount / ((endAt - startAt) / 3600000);
@@ -2701,10 +3319,11 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
   function create() {
     const d = root.document;
     const buildHistory = history.createBuilder();
-    let chosen = [...analysis.categoryIds], notes = [], rawModel = null;
+    let chosen = [...analysis.categoryIds], notes = [], notesByDate = new Map(), rawModel = null;
+    const syncNotesMap = () => { notesByDate = new Map(); for (let i = 0; i < notes.length; i++) notesByDate.set(notes[i].date, notes[i]); };
     const categoryLabel = id => id === "total" && chosen.length !== analysis.categoryIds.length ? "所选类别已估值合计" : id === "total" ? "已估值资产合计" : history.categories[id];
     const analysisView = app.assetAnalysisUI.create((values, records) => {
-      chosen = values; notes = records;
+      chosen = values; notes = records; syncNotesMap();
       if (!rawModel) return;
       model = analysis.select(rawModel, chosen);
       baseline = [model.first, ...model.points].find(p => p?.id === baselineId) || model.baseline;
@@ -2776,7 +3395,8 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
     const enabled = new Set(Object.keys(colors).filter(id => id !== "total")), modeButtons = {}, rangeButtons = {};
     let cursor = null, locatePoint = () => {}, detailRevision = 0, stopped = false, optionsSignature = "", svgBounds = null;
     const detailCache = new Map(), detailPending = new Map();
-    let rangeAnchor = null, rangeEnd = null, dragPointer = null, paintSelection = () => {};
+    let rangeAnchor = null, rangeEnd = null, dragPointer = null, paintSelection = () => {}, moveRaf = 0, pendingMoveEvent = null;
+    const cancelPendingMove = () => { if (moveRaf) { root.cancelAnimationFrame(moveRaf); moveRaf = 0; } pendingMoveEvent = null; };
 
     function clearSelection() {
       rangeAnchor = rangeEnd = null;
@@ -2821,7 +3441,7 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
     }
     function paintComparison() {
       const rows = history.comparison(model.current, baseline).filter(row => row.id === "total" || chosen.includes(row.id)), total = rows[0];
-      const yesterday = model.daily.filter(p => model.current && history.dayNumber(p.at) === history.dayNumber(model.current.at) - 1).at(-1);
+      const yesterday = findYesterday(model.daily, model.current);
       const todayChange = yesterday ? history.pointChange(model.current, yesterday) : { amount: model.today, percent: null };
       const baselineHourly = baseline ? hourlyRate(total.amount, model.current?.at, baseline.at) : null;
       const todayHourly = yesterday ? hourlyRate(todayChange.amount, model.current?.at, yesterday.at) : null;
@@ -2917,8 +3537,9 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
       if (!dataDetails.open) { dataRows.replaceChildren(); dataPager.hidden = true; return; }
       dataPage = Math.max(0, Math.min(dataPage, Math.max(0, Math.ceil(visible.length / 100) - 1)));
       const { t, body } = table(["记录时间（北京时间）", ...graphSeries.map(id => mode === "daily" ? "每日已估值变化" : categoryLabel(id)), "未估值项数", "日期备注"]);
-      const notesByDate = new Map(notes.map(n => [n.date, n.text]));
-      for (const p of visible.slice(dataPage * 100, (dataPage + 1) * 100)) { const tr = el("tr"); tr.append(el("td", timestamp(p.at)), ...graphSeries.map(id => el("td", number(pointValue(p, id)))), el("td", number(p.unpriced)), el("td", notesByDate.get(p.day) || "", "asset-note-cell")); body.append(tr); }
+      const frag = d.createDocumentFragment();
+      for (const p of visible.slice(dataPage * 100, (dataPage + 1) * 100)) { const tr = el("tr"); tr.append(el("td", timestamp(p.at)), ...graphSeries.map(id => el("td", number(pointValue(p, id)))), el("td", number(p.unpriced)), el("td", notesByDate.get(p.day)?.text || "", "asset-note-cell")); frag.append(tr); }
+      body.append(frag);
       dataRows.replaceChildren(t); dataPager.hidden = visible.length <= 100;
       dataPageLabel.textContent = `${dataPage + 1} / ${Math.max(1, Math.ceil(visible.length / 100))} 页 · ${visible.length} 条`;
       previousData.disabled = dataPage === 0; nextData.disabled = (dataPage + 1) * 100 >= visible.length;
@@ -2942,13 +3563,14 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
         row(label, `${signed(delta.amount)}${delta.percent == null ? "" : ` (${signed(delta.percent)}%)`}`, signClass(delta.amount));
       }
       row("未估值", `${point.unpriced} 项`);
-      const annotation = notes.find(n => n.date === point.day);
+      const annotation = notesByDate.get(point.day);
       if (annotation) row("日期备注", annotation.text.length > 60 ? `${annotation.text.slice(0, 60)}…（全文见日期备注）` : annotation.text);
       tooltip.hidden = false; locatePoint(point);
     }
 
     function paintChart() {
       if (!model) return;
+      cancelPendingMove();
       clearSelection();
       svgBounds = null; hoveredIndex = -1;
       for (const [id, b] of Object.entries(modeButtons)) b.setAttribute("aria-pressed", String(id === mode));
@@ -2968,14 +3590,24 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
       title.textContent = filtered ? "所选类别走势" : "资产走势";
       graphSeries = mode === "categories" ? [...enabled].filter(id => chosen.includes(id)) : ["total"];
       visible = invalidDates ? [] : history.range(mode === "daily" ? model.daily : model.points, hasDates ? "all" : days, model.current?.at).filter(p => (!from.value || p.day >= from.value) && (!to.value || p.day <= to.value));
-      const ns = "http://www.w3.org/2000/svg";
-      const shape = (tag, attrs, text) => { const n = d.createElementNS(ns, tag); for (const [key, value] of Object.entries(attrs)) n.setAttribute(key, value); if (text != null) n.textContent = text; svg.append(n); return n; };
+      const ns = "http://www.w3.org/2000/svg", frag = d.createDocumentFragment();
+      const shape = (tag, attrs, text, parent = frag) => { const n = d.createElementNS(ns, tag); for (const [key, value] of Object.entries(attrs)) n.setAttribute(key, value); if (text != null) n.textContent = text; if (parent) parent.append(n); return n; };
       const width = Math.max(350, svg.clientWidth), height = Math.max(220, svg.clientHeight);
       const left = 76, right = width - 14, center = (left + right) / 2, bottom = height - 56;
       svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
-      svg.replaceChildren(); svg.setAttribute("aria-label", `${filtered ? "所选类别 · " : ""}${modeButtons[mode].textContent}，${visible.length} 条${mode === "daily" ? "每日" : "采样"}记录；使用左右方向键查看`);
-      const allValues = visible.flatMap(p => graphSeries.map(id => pointValue(p, id))).filter(n => n != null);
-      const lo = allValues.length ? Math.min(...allValues, ...(mode === "daily" ? [0] : [])) : 0, hi = allValues.length ? Math.max(...allValues, ...(mode === "daily" ? [0] : [])) : 1;
+      svg.setAttribute("aria-label", `${filtered ? "所选类别 · " : ""}${modeButtons[mode].textContent}，${visible.length} 条${mode === "daily" ? "每日" : "采样"}记录；使用左右方向键查看`);
+      let hasValue = false, lo = mode === "daily" ? 0 : Infinity, hi = mode === "daily" ? 0 : -Infinity;
+      for (let i = 0; i < visible.length; i++) {
+        const p = visible[i];
+        for (let j = 0; j < graphSeries.length; j++) {
+          const v = pointValue(p, graphSeries[j]);
+          if (v == null) continue;
+          hasValue = true;
+          if (v < lo) lo = v;
+          if (v > hi) hi = v;
+        }
+      }
+      if (!hasValue) { lo = 0; hi = 1; }
       const pad = Math.max((hi - lo) * 0.08, Math.abs(hi) * 0.01, 1), min = lo - pad, max = hi + pad;
       const firstAt = visible[0]?.at || 0, lastAt = visible.at(-1)?.at || 0;
       const x = p => lastAt === firstAt ? center : left + (p.at - firstAt) / (lastAt - firstAt) * (right - left);
@@ -2993,10 +3625,12 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
         if (firstAt === lastAt && i > 0) break;
         const longRange = lastAt - firstAt >= 60 * history.dayMs;
         shape("text", { ...attrs, y: height - 26 }, history.dayKey(at).slice(longRange ? 2 : 5));
-        if (mode !== "daily" && !longRange) shape("text", { ...attrs, y: height - 8 }, new Date(at).toLocaleTimeString("zh-CN", { timeZone: "Asia/Shanghai", hour: "2-digit", minute: "2-digit", hour12: false }));
+        if (mode !== "daily" && !longRange) shape("text", { ...attrs, y: height - 8 }, hmFormat.format(at));
       }
       const decimatePath = visible.length > 1200;
-      const minDotStep = visible.length > 500 ? 4 : 0;
+      const minDotStep = visible.length * graphSeries.length > 500 ? Math.max(4, Math.ceil(graphSeries.length * 1.5)) : 0;
+      let firstSampleCircle = null;
+      const dotRadius = (right - left) / visible.length < 8 ? 1.5 : 2.8, lastVisible = visible.at(-1);
       for (const id of graphSeries) {
         let lastDot = -Infinity;
         const pathParts = [], areaParts = [];
@@ -3017,8 +3651,8 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
           bucketCol = null;
         };
         const closeArea = () => { flushBucket(); if (previous) areaParts.push(`L${lastX},${bottom} L${firstX},${bottom} Z`); };
-        for (const p of visible) {
-          const value = pointValue(p, id);
+        for (let i = 0; i < visible.length; i++) {
+          const p = visible[i], value = pointValue(p, id);
           if (value == null) { closeArea(); previous = null; continue; }
           const connected = previous && (id !== "total" || p.coverage === previous.coverage) && history.dayNumber(p.at) - history.dayNumber(previous.at) <= 1;
           const xx = x(p), yy = y(value);
@@ -3029,8 +3663,8 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
             const col = Math.round(xx);
             if (col === bucketCol) {
               bLastY = yy;
-              if (yy < bMinY) { bMinY = yy; bMinFirst = true; }
-              if (yy > bMaxY) { bMaxY = yy; bMinFirst = false; }
+              if (yy < bMinY) { bMinY = yy; bMinFirst = false; }
+              if (yy > bMaxY) { bMaxY = yy; bMinFirst = true; }
             } else {
               flushBucket();
               bucketCol = col; bFirstY = bLastY = bMinY = bMaxY = yy; bMinFirst = true;
@@ -3039,8 +3673,9 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
           } else {
             lastX = xx; pathParts.push(`L${xx},${yy}`); areaParts.push(`L${xx},${yy}`);
           }
-          if (!minDotStep || xx - lastDot >= minDotStep || p === visible.at(-1)) {
-            shape("circle", { cx: xx, cy: yy, r: (right - left) / visible.length < 8 ? 1.5 : 2.8, fill: colors[id], "data-sample": "true" });
+          if (!minDotStep || xx - lastDot >= minDotStep || p === lastVisible) {
+            const dot = shape("circle", { cx: xx, cy: yy, r: dotRadius, fill: colors[id], "data-sample": "true" });
+            if (!firstSampleCircle) firstSampleCircle = dot;
             lastDot = xx;
           }
           previous = p;
@@ -3048,23 +3683,27 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
         closeArea();
         const path = pathParts.join(" "), area = areaParts.join(" ");
         if (id === "total" && mode === "total" && area) {
-          const fill = shape("path", { d: area, fill: colors[id], "fill-opacity": 0.11, "pointer-events": "none" });
-          svg.insertBefore(fill, svg.querySelector("circle[data-sample]"));
+          const fill = shape("path", { d: area, fill: colors[id], "fill-opacity": 0.11, "pointer-events": "none" }, null, null);
+          frag.insertBefore(fill, firstSampleCircle);
         }
         if (path) shape("path", { d: path, fill: "none", stroke: colors[id], "stroke-width": 2.2, "vector-effect": "non-scaling-stroke", "pointer-events": "none" });
       }
-      if (!allValues.length) shape("text", { x: center, y: height / 2, "text-anchor": "middle", fill: "var(--assets-muted)", "font-size": 14 }, visible.length ? mode === "daily" ? "尚无连续两天记录，跨日后可查看每日变化" : "暂无已估值数据可绘制" : "此范围内暂无历史记录");
+      if (!hasValue) shape("text", { x: center, y: height / 2, "text-anchor": "middle", fill: "var(--assets-muted)", "font-size": 14 }, visible.length ? mode === "daily" ? "尚无连续两天记录，跨日后可查看每日变化" : "暂无已估值数据可绘制" : "此范围内暂无历史记录");
       else if (visible.length === 1) shape("text", { x: center, y: 19, "text-anchor": "middle", fill: "var(--assets-muted)", "font-size": 13 }, "已保存首个采样点，后续采样后显示走势");
-      for (const annotation of notes) {
-        const p = visible.find(row => row.day === annotation.date);
-        if (!p) continue;
-        const marker = shape("path", { d: `M${x(p)},14 l4.5,4.5 l-4.5,4.5 l-4.5,-4.5 Z`, fill: "var(--assets-accent)", "data-note-date": annotation.date });
-        const description = d.createElementNS(ns, "title"); description.textContent = `${annotation.date}：${annotation.text}`; marker.append(description);
+      if (notes.length && visible.length) {
+        const visibleFirstByDay = new Map();
+        for (let i = 0; i < visible.length; i++) if (!visibleFirstByDay.has(visible[i].day)) visibleFirstByDay.set(visible[i].day, visible[i]);
+        for (let i = 0; i < notes.length; i++) {
+          const annotation = notes[i], p = visibleFirstByDay.get(annotation.date);
+          if (!p) continue;
+          const marker = shape("path", { d: `M${x(p)},14 l4.5,4.5 l-4.5,4.5 l-4.5,-4.5 Z`, fill: "var(--assets-accent)", "data-note-date": annotation.date });
+          const description = d.createElementNS(ns, "title"); description.textContent = `${annotation.date}：${annotation.text}`; marker.append(description);
+        }
       }
       paintData();
       cursor = shape("g", { class: "asset-history-cursor", visibility: "hidden", "pointer-events": "none", "aria-hidden": "true" });
-      const guide = shape("line", { y1: 26, y2: bottom, stroke: "var(--assets-accent)", "stroke-width": 1, "stroke-dasharray": "4 3" }); cursor.append(guide);
-      const markers = graphSeries.map(id => { const dot = shape("circle", { r: 5.5, fill: colors[id], stroke: "var(--assets-bg)", "stroke-width": 2 }); cursor.append(dot); return dot; });
+      const guide = shape("line", { y1: 26, y2: bottom, stroke: "var(--assets-accent)", "stroke-width": 1, "stroke-dasharray": "4 3" }, null, cursor);
+      const markers = graphSeries.map(id => shape("circle", { r: 5.5, fill: colors[id], stroke: "var(--assets-bg)", "stroke-width": 2 }, null, cursor));
       locatePoint = point => {
         const xx = x(point); cursor.setAttribute("visibility", "visible"); guide.setAttribute("x1", xx); guide.setAttribute("x2", xx);
         markers.forEach((dot, index) => { const value = pointValue(point, graphSeries[index]); dot.setAttribute("visibility", value == null ? "hidden" : "visible"); dot.setAttribute("cx", xx); dot.setAttribute("cy", value == null ? 26 : y(value)); });
@@ -3072,17 +3711,20 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
         tooltip.style.left = `${Math.max(4, Math.min(width - panelWidth - 4, preferred))}px`;
       };
       const selectionLayer = shape("g", { "pointer-events": "none", "aria-hidden": "true", "data-range-selection": "true", visibility: "hidden" });
+      svg.replaceChildren(frag);
       paintSelection = () => {
         selectionLayer.replaceChildren();
         selectionLayer.setAttribute("visibility", rangeAnchor == null ? "hidden" : "visible");
         if (rangeAnchor == null || !visible[rangeAnchor] || !visible[rangeEnd]) return;
         const a = x(visible[rangeAnchor]), b = x(visible[rangeEnd]);
-        const shade = shape("rect", { x: Math.min(a, b), y: 26, width: Math.abs(b - a), height: bottom - 26, fill: "var(--assets-accent)", "fill-opacity": .12 }); selectionLayer.append(shade);
+        const selFrag = d.createDocumentFragment();
+        shape("rect", { x: Math.min(a, b), y: 26, width: Math.abs(b - a), height: bottom - 26, fill: "var(--assets-accent)", "fill-opacity": .12 }, null, selFrag);
         for (const index of [rangeAnchor, rangeEnd]) {
           const p = visible[index], xx = x(p);
-          selectionLayer.append(shape("line", { x1: xx, x2: xx, y1: 26, y2: bottom, stroke: "var(--assets-accent)", "stroke-width": 1.5 }));
-          for (const id of graphSeries) { const v = pointValue(p, id); if (v != null) selectionLayer.append(shape("circle", { cx: xx, cy: y(v), r: 6, fill: colors[id], stroke: "var(--assets-bg)", "stroke-width": 2 })); }
+          shape("line", { x1: xx, x2: xx, y1: 26, y2: bottom, stroke: "var(--assets-accent)", "stroke-width": 1.5 }, null, selFrag);
+          for (const id of graphSeries) { const v = pointValue(p, id); if (v != null) shape("circle", { cx: xx, cy: y(v), r: 6, fill: colors[id], stroke: "var(--assets-bg)", "stroke-width": 2 }, null, selFrag); }
         }
+        selectionLayer.append(selFrag);
       };
       showPoint(visible.length - 1, false);
       const getBounds = () => svgBounds || (svgBounds = svg.getBoundingClientRect());
@@ -3098,18 +3740,7 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
         for (let i = nearest + 1; i < visible.length && x(visible[i]) - nearestX <= 0.5; i++) nearest = i;
         return nearest;
       };
-      svg.onpointerenter = () => { svgBounds = svg.getBoundingClientRect(); };
-      svg.onpointerdown = event => {
-        if (!event.isPrimary || event.button !== 0 || visible.length < 2 || mode === "daily") return;
-        svgBounds = svg.getBoundingClientRect();
-        const index = nearestPoint(event);
-        if (rangeAnchor != null && (Math.abs(event.clientX - svgBounds.left - x(visible[rangeAnchor])) <= 14 || Math.abs(event.clientX - svgBounds.left - x(visible[rangeEnd])) <= 14)) {
-          if (Math.abs(index - rangeAnchor) < Math.abs(index - rangeEnd)) rangeAnchor = rangeEnd;
-        } else rangeAnchor = index;
-        rangeEnd = index; dragPointer = event.pointerId;
-        svg.focus({ preventScroll: true }); svg.setPointerCapture(dragPointer); showSelection();
-      };
-      svg.onpointermove = event => {
+      const applyMove = event => {
         if (!visible.length) return;
         const index = nearestPoint(event);
         if (dragPointer === event.pointerId) {
@@ -3120,17 +3751,46 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
           showPoint(index);
         }
       };
+      svg.onpointerenter = () => { svgBounds = svg.getBoundingClientRect(); };
+      svg.onpointerdown = event => {
+        if (!event.isPrimary || event.button !== 0 || visible.length < 2 || mode === "daily") return;
+        cancelPendingMove();
+        svgBounds = svg.getBoundingClientRect();
+        const index = nearestPoint(event);
+        const pointerX = svgBounds.width > 0 ? (event.clientX - svgBounds.left) / svgBounds.width * width : 0;
+        if (rangeAnchor != null && (Math.abs(pointerX - x(visible[rangeAnchor])) <= 14 || Math.abs(pointerX - x(visible[rangeEnd])) <= 14)) {
+          if (Math.abs(index - rangeAnchor) < Math.abs(index - rangeEnd)) rangeAnchor = rangeEnd;
+        } else rangeAnchor = index;
+        rangeEnd = index; dragPointer = event.pointerId;
+        svg.focus({ preventScroll: true }); svg.setPointerCapture(dragPointer); showSelection();
+      };
+      svg.onpointermove = event => {
+        if (!visible.length) return;
+        if (!moveRaf) {
+          applyMove(event);
+          moveRaf = root.requestAnimationFrame(() => {
+            moveRaf = 0;
+            if (pendingMoveEvent) {
+              const ev = pendingMoveEvent; pendingMoveEvent = null;
+              applyMove(ev);
+            }
+          });
+        } else {
+          pendingMoveEvent = { clientX: event.clientX, pointerId: event.pointerId };
+        }
+      };
       svg.onpointerup = event => {
         if (dragPointer !== event.pointerId) return;
+        cancelPendingMove();
         rangeEnd = nearestPoint(event); selected = rangeEnd;
         dragPointer = null; if (svg.hasPointerCapture(event.pointerId)) svg.releasePointerCapture(event.pointerId);
         showSelection();
       };
-      svg.onpointercancel = () => clearSelection();
+      svg.onpointercancel = () => { cancelPendingMove(); clearSelection(); };
       svg.onlostpointercapture = () => { dragPointer = null; };
     }
 
-    svg.onpointerleave = () => { svgBounds = null; if (d.activeElement !== svg) hidePoint(); };
+    svg.onpointerleave = () => { cancelPendingMove(); svgBounds = null; if (d.activeElement !== svg) hidePoint(); };
     svg.onfocus = () => { if (rangeAnchor == null) showPoint(selected); }; svg.onblur = hidePoint;
     svg.onkeydown = event => {
       if (event.key === "Escape") { clearSelection(); hidePoint(); }
@@ -3163,7 +3823,12 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
       stats,
       analysisControls,
       notes: analysisView.notesPanel,
-      destroy() { stopped = true; detailRevision++; detailCache.clear(); detailPending.clear(); observer.disconnect(); analysisView.destroy(); },
+      destroy() {
+        stopped = true; cancelPendingMove();
+        detailRevision++; detailCache.clear(); detailPending.clear();
+        state = {}; model = rawModel = baseline = null; visible = []; notes = []; notesByDate.clear();
+        observer.disconnect(); analysisView.destroy();
+      },
       update(value) {
         state = value;
         help.textContent = `按实际保存的采样时间绘图，当前每 ${state.samplingMinutes ?? 30} 分钟采样（默认 30 分钟）；手动采集保存的记录也会显示。时间为北京时间，缺失日期不连线，不补造离线采样。新增技能和神龛前后的总额口径不同，交界处断线且不计算增减；选择两边都有的类别可继续比较。每日变化单独按每天最后一条保存记录计算。悬停或使用左右方向键查看记录，按住横向拖动或 Shift＋方向键对比任意挂机区间时速，Esc 清除选区。`;
@@ -3172,14 +3837,14 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
         if (!state.current?.config || ![2, 3, 4].includes(state.current.snapshot.schema)) {
           element.hidden = ledger.hidden = true; clearSelection(); stats.replaceChildren(); stats.hidden = analysisControls.hidden = true;
           note.textContent = ""; model = rawModel = null; seriesSignature = liveSignature = ""; lastScope = lastDayKey = "";
-          detailRevision++; detailCache.clear(); detailPending.clear(); chosen = [...analysis.categoryIds]; notes = []; analysisView.update(null); return;
+          detailRevision++; detailCache.clear(); detailPending.clear(); chosen = [...analysis.categoryIds]; notes = []; notesByDate.clear(); analysisView.update(null); return;
         }
         element.hidden = ledger.hidden = false; stats.hidden = analysisControls.hidden = false;
         const { snapshot, config } = state.current;
         const scope = `${snapshot.server}:${snapshot.characterId}`;
         if (scope !== lastScope) {
           detailRevision++; detailCache.clear(); detailPending.clear(); optionsSignature = ""; dataPage = 0;
-          chosen = [...analysis.categoryIds]; notes = []; rawModel = null; seriesSignature = liveSignature = ""; baselineId = ""; days = "all";
+          chosen = [...analysis.categoryIds]; notes = []; notesByDate.clear(); rawModel = null; seriesSignature = liveSignature = ""; baselineId = ""; days = "all";
           from.value = to.value = ""; dates.hidden = true; lastScope = scope; lastDayKey = ""; diff.open = false; compareDetails.open = false;
         }
         analysisView.update(snapshot, state.spriteBase);
@@ -3202,7 +3867,7 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
         if (rawModel && nextSeriesSig === seriesSignature && dayKey === lastDayKey && snapshot.observedAt >= maxSavedAt) {
           liveSignature = nextLiveSig;
           const rawCurrent = pointFromValuation(snapshot, config, state.valuation, "known");
-          const yesterday = rawModel.daily.filter(p => history.dayNumber(p.at) === history.dayNumber(rawCurrent.at) - 1).at(-1);
+          const yesterday = findYesterday(rawModel.daily, rawCurrent);
           rawModel = { ...rawModel, current: rawCurrent, today: history.pointChange(rawCurrent, yesterday).amount };
           if (chosen.length === analysis.categoryIds.length) {
             model = rawModel;
@@ -3219,8 +3884,9 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
         seriesSignature = nextSeriesSig;
         liveSignature = nextLiveSig;
         lastDayKey = dayKey;
-        rawModel = summaries ? history.buildSummaries(summaries, state.current, "known")
-          : buildHistory(entries || [], state.current, "native", state.data?.first, "known");
+        const currentEntry = { ...state.current, valuation: state.valuation };
+        rawModel = summaries ? history.buildSummaries(summaries, currentEntry, "known")
+          : buildHistory(entries || [], currentEntry, "native", state.data?.first, "known");
         model = analysis.select(rawModel, chosen);
         baseline = [model.first, ...model.points].find(p => p?.id === baselineId) || model.baseline;
         paintOptions();
@@ -3241,8 +3907,11 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
   const labels = { cash: "金币", inventory: "库存", equipped: "穿戴装备", other: "其他位置", market: "市场资产", houses: "房屋", abilities: "技能", shrines: "神龛" };
   const sunkIds = new Set(["houses", "abilities", "shrines"]);
   const roomNames = { dairy_barn: "牛棚", garden: "花园", log_shed: "伐木屋", forge: "锻造厂", workshop: "工坊", sewing_parlor: "缝纫室", kitchen: "厨房", brewery: "酿造厂", laboratory: "实验室", observatory: "天文台", dining_room: "餐厅", library: "图书馆", dojo: "道场", armory: "军械库", gym: "健身房", archery_range: "射箭场", mystical_study: "神秘研究室" };
-  const money = n => n == null ? "未估值" : n.toLocaleString("zh-CN", { maximumFractionDigits: 2 });
-  const time = n => typeof n === "number" && n > 0 ? new Date(n).toLocaleString("zh-CN") : "尚未保存";
+  const moneyFormat = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 2 });
+  const timeFormat = new Intl.DateTimeFormat("zh-CN", { year: "numeric", month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
+  const zhCollator = new Intl.Collator("zh");
+  const money = n => n == null ? "未估值" : moneyFormat.format(n);
+  const time = n => typeof n === "number" && n > 0 ? timeFormat.format(n) : "尚未保存";
 
   function create({ onRefresh, onExport, onImport, onSamplingChange }) {
     const document = root.document;
@@ -3382,7 +4051,7 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
     docsView.append(diagCard, rulesDoc, interactDoc, storageDoc);
 
     let state = {}, category = "all", quickLens = "all", page = 0, importData = null, stopped = false;
-    let overviewSignature = "", holdingsSignature = "", progressionSignature = "", tableSignature = "";
+    let summarySignature = "", overviewSignature = "", holdingsSignature = "", progressionSignature = "", tableSignature = "";
     let cachedSprite = "", cachedValKey = "", cachedValuation = null;
     let filterButtons = {}, quickButtons = {}, distributionButtons = {}, roomOpen = new Set();
 
@@ -3390,7 +4059,7 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
     function showView(id) {
       for (const [key, section] of Object.entries(sections)) { section.hidden = key !== id; viewButtons[key].setAttribute("aria-pressed", String(key === id)); }
       body.scrollTop = 0;
-      if (id === "progression" && state.snapshot && state.config) render();
+      if ((id === "overview" || id === "details" || id === "progression") && state.snapshot && state.config) render();
     }
     for (const [id, title] of [["overview", "概览"], ["details", "资产明细"], ["progression", "基建沉淀"], ["management", "数据管理"], ["docs", "说明"]]) {
       const btn = el("button", title); btn.type = "button"; btn.dataset.assetView = id;
@@ -3402,7 +4071,7 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
     element.append(header, navigation, body);
     document.body.append(element);
 
-    allHoldings.onclick = () => { category = "all"; quickLens = "all"; page = 0; query.value = ""; showView("details"); render(); query.focus(); };
+    allHoldings.onclick = () => { category = "all"; quickLens = "all"; page = 0; query.value = ""; showView("details"); query.focus(); };
 
     for (const [id, label] of [["all", "全部状态"], ["sellable", "库存可交易清仓"], ["unclaimed", "市场待领取"], ["unpriced", "仅看未估值"]]) {
       const btn = el("button", label); btn.type = "button"; btn.dataset.quickLens = id;
@@ -3464,7 +4133,7 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
       const houseCard = el("section", null, "asset-progression-card");
       const houseHead = el("div", null, "asset-section-header");
       const jumpHouse = el("button", "逐级材料 →"); jumpHouse.type = "button";
-      jumpHouse.onclick = () => { category = "houses"; quickLens = "all"; page = 0; showView("details"); render(); };
+      jumpHouse.onclick = () => { category = "houses"; quickLens = "all"; page = 0; showView("details"); };
       houseHead.append(el("h3", `房屋重建 · ${money(valuation.totals.houses)}`), jumpHouse);
       const houseList = el("div", null, "asset-progression-list");
       for (const h of [...valuation.houses].sort((a, b) => b.known - a.known)) {
@@ -3529,7 +4198,7 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
         marketMini.replaceChildren(el("span", "市场挂单 —"));
         dnaSummary.replaceChildren(); dnaTrack.replaceChildren();
         holdingsBody.replaceChildren(el("p", "等待资产数据", "asset-empty"));
-        overviewSignature = holdingsSignature = progressionSignature = tableSignature = cachedValKey = ""; cachedValuation = null;
+        summarySignature = overviewSignature = holdingsSignature = progressionSignature = tableSignature = cachedValKey = ""; cachedValuation = null;
         allocationRing.style.background = "var(--assets-line)"; allocationLabel.replaceChildren(el("strong", "—"), el("span", "等待数据"));
         largest.replaceChildren(); distributionList.replaceChildren(); distributionButtons = {};
         categories.replaceChildren(); filterButtons = {}; filterSummary.textContent = "";
@@ -3550,7 +4219,8 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
       }
       const valuation = cachedValuation, base = sprite();
       const namesKey = state.namesRevision ?? Object.keys(state.names || {}).length;
-      const stale = snapshot.nativeMarket?.observedAt && Date.now() - snapshot.nativeMarket.observedAt >= 300000;
+      const priceAt = state.nativeCheckedAt ?? snapshot.nativeMarket?.observedAt;
+      const stale = priceAt && Date.now() - priceAt >= 300000;
 
       historyView.update({
         current: { snapshot, config },
@@ -3567,22 +4237,9 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
 
       warning.textContent = [error, ...valuation.issues, valuation.unpriced ? `${valuation.unpriced} 项未估值；合计只包含已知价值。` : "", stale ? "原生价格已超过五分钟未成功刷新，请留意采集时间。" : ""].filter(Boolean).join("\n");
 
-      // Single O(N) pass for counts & market unclaimed totals
-      const countsByCat = { all: valuation.houses.length, cash: 0, inventory: 0, equipped: 0, other: 0, market: 0, houses: valuation.houses.length, abilities: 0, shrines: 0 };
-      let unclaimedKnown = 0, unclaimedItems = 0;
-      for (const l of valuation.lines) {
-        countsByCat[l.category] = (countsByCat[l.category] || 0) + 1;
-        if (l.category !== "houses") countsByCat.all++;
-        if (l.category === "market" && (l.location === "待领取金币" || l.location === "待领取物品")) {
-          unclaimedItems++;
-          if (l.subtotal > 0) unclaimedKnown += l.subtotal;
-        }
-      }
-
-      // Skip rebuilding Overview Hero / DNA / Holdings DOM if fingerprint, rules, names & sprite did not change!
-      const nextOverviewSig = `${snapshot.fingerprint}|${snapshot.rulesId}|${ snapshot.schema }|${namesKey}|${base}`;
-      if (nextOverviewSig !== overviewSignature) {
-        overviewSignature = nextOverviewSig;
+      const nextOverviewSig = `${snapshot.fingerprint}|${snapshot.rulesId}|${snapshot.schema}|${namesKey}|${base}`;
+      if (nextOverviewSig !== summarySignature) {
+        summarySignature = nextOverviewSig;
         const total = el("strong", null, "asset-total");
         const groups = money(valuation.knownTotal).split(",");
         groups.forEach((group, index) => {
@@ -3598,83 +4255,98 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
         const totalHeading = el("h3", valuation.complete ? "总资产" : "已估值合计");
         total.title = snapshot.schema >= 4 ? "游戏原生市场价格估值，包含房屋、技能和公会共享神龛的重建价值" : "游戏原生市场价格估值，包含房屋重建价值；该记录未采集技能和神龛";
         summary.replaceChildren(totalHeading, total);
-
-        const cashShare = valuation.knownTotal > 0 && valuation.totals.cash != null ? `${(valuation.totals.cash / valuation.knownTotal * 100).toFixed(1)}%` : "—";
-        const cashLabel = el("span", null, "asset-metric-label");
-        cashLabel.append(app.itemUI.identity({ itemHrid: core.coin }, base, "金币余额"));
-        cashSummary.replaceChildren(cashLabel, el("strong", money(valuation.totals.cash)), el("p", `${valuation.complete ? "占总资产" : "占已知价值"} ${cashShare}`, "asset-metric-scope"));
-
-        marketMini.replaceChildren();
-        const marketJump = el("button", `市场挂单 ${money(valuation.totals.market)} →`);
-        marketJump.type = "button";
-        marketJump.onclick = () => { category = "market"; quickLens = unclaimedItems ? "unclaimed" : "all"; page = 0; query.value = ""; showView("details"); render(); filterButtons.market?.focus(); };
-        marketMini.append(marketJump);
-        if (unclaimedItems > 0) {
-          marketMini.append(el("span", unclaimedKnown > 0 ? `待领 ${money(unclaimedKnown)}` : `${unclaimedItems} 项待领`, "asset-unclaimed-badge"));
-        }
-
-        const compositionColors = app.styles.categoryColors;
-        let allocationEnd = 0, liquidSum = 0, sunkSum = 0;
-        const allocationStops = [];
-        dnaTrack.replaceChildren();
-        for (const [id, title] of Object.entries(labels)) {
-          const value = valuation.totals[id], percent = valuation.knownTotal > 0 && value != null ? value / valuation.knownTotal * 100 : null;
-          if (value > 0) {
-            if (sunkIds.has(id)) sunkSum += value; else liquidSum += value;
-          }
-          if (percent > 0) {
-            const start = allocationEnd; allocationEnd = Math.min(100, allocationEnd + percent);
-            allocationStops.push(`${compositionColors[id]} ${start}% ${allocationEnd}%`);
-            const seg = el("div", null, `asset-dna-seg${sunkIds.has(id) ? " asset-dna-seg-sunk" : ""}`);
-            seg.style.width = `${percent}%`; seg.style.backgroundColor = compositionColors[id];
-            seg.title = `${title}：${money(value)} (${percent.toFixed(1)}%)`;
-            dnaTrack.append(seg);
-          }
-          let row = distributionButtons[id];
-          if (!row) {
-            row = el("button", null, "asset-distribution-row"); row.type = "button"; row.dataset.distributionCategory = id;
-            row.onclick = () => { category = id; quickLens = "all"; page = 0; query.value = ""; showView("details"); render(); filterButtons[id]?.focus(); };
-            distributionButtons[id] = row; distributionList.append(row);
-          }
-          const label = el("span", null, "asset-distribution-name");
-          if (id === "cash") label.append(app.itemUI.identity({ itemHrid: core.coin }, base, title)); else label.textContent = title;
-          const amount = el("strong", value == null ? "未采集" : money(value) + (valuation.categoryComplete[id] ? "" : " + 未估值"));
-          const share = el("span", percent == null ? "—" : `${percent.toFixed(1)}%`, "asset-share");
-          const track = el("span", null, "asset-distribution-track"), fill = el("span");
-          track.setAttribute("aria-hidden", "true"); fill.style.width = `${Math.max(0, Math.min(100, percent || 0))}%`; fill.style.background = compositionColors[id]; track.append(fill);
-          row.dataset.zero = String(value === 0);
-          row.style.setProperty("--category-color", compositionColors[id]);
-          row.replaceChildren(label, amount, share, track);
-          row.title = `查看${title}明细`;
-        }
-
-        const liquidPct = valuation.knownTotal > 0 ? `${(liquidSum / valuation.knownTotal * 100).toFixed(1)}%` : "—";
-        const sunkPct = valuation.knownTotal > 0 ? `${(sunkSum / valuation.knownTotal * 100).toFixed(1)}%` : "—";
-        dnaSummary.replaceChildren(
-          el("span", `● 可支配流通 ${money(core.amount(liquidSum))} (${liquidPct})`, "asset-dna-liquid"),
-          el("span", `▨ 基建沉淀 ${money(core.amount(sunkSum))} (${sunkPct})`, "asset-dna-sunk-label")
-        );
-
-        allocationRing.style.background = allocationStops.length ? `conic-gradient(${allocationStops.join(",")})` : "var(--assets-line)";
-        const collected = Object.values(valuation.totals).filter(value => value != null).length;
-        allocationLabel.replaceChildren(el("strong", `${collected} 类`), el("span", valuation.knownTotal > 0 ? valuation.complete ? "资产构成" : "已知价值构成" : "暂无已知价值"));
-        const largestCategory = valuation.knownTotal > 0 ? Object.keys(labels).filter(id => valuation.totals[id] > 0).sort((a, b) => valuation.totals[b] - valuation.totals[a])[0] : null;
-        largest.replaceChildren(
-          el("span", valuation.complete ? "最大类别" : "已知价值最多"),
-          el("strong", labels[largestCategory] || "—"),
-          el("span", largestCategory ? `${(valuation.totals[largestCategory] / valuation.knownTotal * 100).toFixed(1)}%` : "—", "asset-allocation-percent"),
-          el("small", largestCategory ? money(valuation.totals[largestCategory]) : "暂无已知价值")
-        );
-        if (largestCategory) largest.style.setProperty("--category-color", compositionColors[largestCategory]);
       }
 
-      if (nextOverviewSig !== holdingsSignature) {
-        const leading = valuation.lines.filter(line => line.category !== "houses" && line.itemHrid !== core.coin && line.subtotal != null && line.subtotal > 0).sort((a, b) => b.subtotal - a.subtotal).slice(0, 5);
-        holdingsBody.replaceChildren(leading.length ? table(leading, base, "asset-holding-table") : el("p", "暂无已估值物品。", "asset-empty"));
-        holdingsSignature = nextOverviewSig;
+      if (!overview.hidden) {
+        if (nextOverviewSig !== overviewSignature) {
+          overviewSignature = nextOverviewSig;
+          let unclaimedKnown = 0, unclaimedItems = 0;
+          for (let i = 0; i < valuation.lines.length; i++) {
+            const l = valuation.lines[i];
+            if (l.category === "market" && (l.location === "待领取金币" || l.location === "待领取物品")) {
+              unclaimedItems++;
+              if (l.subtotal > 0) unclaimedKnown += l.subtotal;
+            }
+          }
+
+          const cashShare = valuation.knownTotal > 0 && valuation.totals.cash != null ? `${(valuation.totals.cash / valuation.knownTotal * 100).toFixed(1)}%` : "—";
+          const cashLabel = el("span", null, "asset-metric-label");
+          cashLabel.append(app.itemUI.identity({ itemHrid: core.coin }, base, "金币余额"));
+          cashSummary.replaceChildren(cashLabel, el("strong", money(valuation.totals.cash)), el("p", `${valuation.complete ? "占总资产" : "占已知价值"} ${cashShare}`, "asset-metric-scope"));
+
+          marketMini.replaceChildren();
+          const marketJump = el("button", `市场挂单 ${money(valuation.totals.market)} →`);
+          marketJump.type = "button";
+          marketJump.onclick = () => { category = "market"; quickLens = unclaimedItems ? "unclaimed" : "all"; page = 0; query.value = ""; showView("details"); filterButtons.market?.focus(); };
+          marketMini.append(marketJump);
+          if (unclaimedItems > 0) {
+            marketMini.append(el("span", unclaimedKnown > 0 ? `待领 ${money(unclaimedKnown)}` : `${unclaimedItems} 项待领`, "asset-unclaimed-badge"));
+          }
+
+          const compositionColors = app.styles.categoryColors;
+          let allocationEnd = 0, liquidSum = 0, sunkSum = 0;
+          const allocationStops = [];
+          dnaTrack.replaceChildren();
+          for (const [id, title] of Object.entries(labels)) {
+            const value = valuation.totals[id], percent = valuation.knownTotal > 0 && value != null ? value / valuation.knownTotal * 100 : null;
+            if (value > 0) {
+              if (sunkIds.has(id)) sunkSum += value; else liquidSum += value;
+            }
+            if (percent > 0) {
+              const start = allocationEnd; allocationEnd = Math.min(100, allocationEnd + percent);
+              allocationStops.push(`${compositionColors[id]} ${start}% ${allocationEnd}%`);
+              const seg = el("div", null, `asset-dna-seg${sunkIds.has(id) ? " asset-dna-seg-sunk" : ""}`);
+              seg.style.width = `${percent}%`; seg.style.backgroundColor = compositionColors[id];
+              seg.title = `${title}：${money(value)} (${percent.toFixed(1)}%)`;
+              dnaTrack.append(seg);
+            }
+            let row = distributionButtons[id];
+            if (!row) {
+              row = el("button", null, "asset-distribution-row"); row.type = "button"; row.dataset.distributionCategory = id;
+              row.onclick = () => { category = id; quickLens = "all"; page = 0; query.value = ""; showView("details"); filterButtons[id]?.focus(); };
+              distributionButtons[id] = row; distributionList.append(row);
+            }
+            const label = el("span", null, "asset-distribution-name");
+            if (id === "cash") label.append(app.itemUI.identity({ itemHrid: core.coin }, base, title)); else label.textContent = title;
+            const amount = el("strong", value == null ? "未采集" : money(value) + (valuation.categoryComplete[id] ? "" : " + 未估值"));
+            const share = el("span", percent == null ? "—" : `${percent.toFixed(1)}%`, "asset-share");
+            const track = el("span", null, "asset-distribution-track"), fill = el("span");
+            track.setAttribute("aria-hidden", "true"); fill.style.width = `${Math.max(0, Math.min(100, percent || 0))}%`; fill.style.background = compositionColors[id]; track.append(fill);
+            row.dataset.zero = String(value === 0);
+            row.style.setProperty("--category-color", compositionColors[id]);
+            row.replaceChildren(label, amount, share, track);
+            row.title = `查看${title}明细`;
+          }
+
+          const liquidPct = valuation.knownTotal > 0 ? `${(liquidSum / valuation.knownTotal * 100).toFixed(1)}%` : "—";
+          const sunkPct = valuation.knownTotal > 0 ? `${(sunkSum / valuation.knownTotal * 100).toFixed(1)}%` : "—";
+          dnaSummary.replaceChildren(
+            el("span", `● 可支配流通 ${money(core.amount(liquidSum))} (${liquidPct})`, "asset-dna-liquid"),
+            el("span", `▨ 基建沉淀 ${money(core.amount(sunkSum))} (${sunkPct})`, "asset-dna-sunk-label")
+          );
+
+          allocationRing.style.background = allocationStops.length ? `conic-gradient(${allocationStops.join(",")})` : "var(--assets-line)";
+          const collected = Object.values(valuation.totals).filter(value => value != null).length;
+          allocationLabel.replaceChildren(el("strong", `${collected} 类`), el("span", valuation.knownTotal > 0 ? valuation.complete ? "资产构成" : "已知价值构成" : "暂无已知价值"));
+          const largestCategory = valuation.knownTotal > 0 ? Object.keys(labels).filter(id => valuation.totals[id] > 0).sort((a, b) => valuation.totals[b] - valuation.totals[a])[0] : null;
+          largest.replaceChildren(
+            el("span", valuation.complete ? "最大类别" : "已知价值最多"),
+            el("strong", labels[largestCategory] || "—"),
+            el("span", largestCategory ? `${(valuation.totals[largestCategory] / valuation.knownTotal * 100).toFixed(1)}%` : "—", "asset-allocation-percent"),
+            el("small", largestCategory ? money(valuation.totals[largestCategory]) : "暂无已知价值")
+          );
+          if (largestCategory) largest.style.setProperty("--category-color", compositionColors[largestCategory]);
+        }
+
+        if (nextOverviewSig !== holdingsSignature) {
+          const leading = valuation.lines.filter(line => line.category !== "houses" && line.itemHrid !== core.coin && line.subtotal != null && line.subtotal > 0).sort((a, b) => b.subtotal - a.subtotal).slice(0, 5);
+          holdingsBody.replaceChildren(leading.length ? table(leading, base, "asset-holding-table") : el("p", "暂无已估值物品。", "asset-empty"));
+          holdingsSignature = nextOverviewSig;
+        }
       }
 
       if (!progressionView.hidden) renderProgression(valuation, base, namesKey);
+      if (detailView.hidden) return;
 
       for (const [id, title] of [["all", "全部"], ...Object.entries(labels)]) {
         if (!filterButtons[id]) {
@@ -3689,6 +4361,13 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
       const sig = `${snapshot.fingerprint}|${snapshot.rulesId}|${namesKey}|${category}|${quickLens}|${query.value}|${sort.value}|${page}|${base}`;
       if (sig === tableSignature) return;
       tableSignature = sig;
+
+      const countsByCat = { all: valuation.houses.length, cash: 0, inventory: 0, equipped: 0, other: 0, market: 0, houses: valuation.houses.length, abilities: 0, shrines: 0 };
+      for (let i = 0; i < valuation.lines.length; i++) {
+        const cat = valuation.lines[i].category;
+        countsByCat[cat] = (countsByCat[cat] || 0) + 1;
+        if (cat !== "houses") countsByCat.all++;
+      }
 
       for (const [id, title] of [["all", "全部"], ...Object.entries(labels)]) {
         const badge = el("span", String(countsByCat[id] ?? 0), "asset-cat-count"); badge.setAttribute("aria-hidden", "true");
@@ -3714,23 +4393,44 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
         for (const house of matchedHouses) {
           const detailsNode = el("details"); detailsNode.dataset.room = house.houseRoomHrid; detailsNode.open = roomOpen.has(house.houseRoomHrid);
           detailsNode.append(el("summary", `${roomLabel(house)} · ${house.level ?? "未知"} 级 · ${money(house.known)}${house.complete ? "" : " + 未估值"}`));
-          detailsNode.append(table(house.lines, base));
-          for (const level of house.levels) {
-            const detail = el("details"); detail.append(el("summary", `${level.level - 1} → ${level.level} 级材料`));
-            detail.append(table(level.materials.filter(row => row.count !== 0).map(row => {
-              const priceLine = house.lines.find(line => core.key(line) === core.key(row));
-              return { ...priceLine, ...row, subtotal: row.count != null && priceLine?.price != null ? core.amount(row.count * priceLine.price) : null };
-            }), base)); detailsNode.append(detail);
-          }
+          const lineByKey = new Map();
+          for (let i = 0; i < house.lines.length; i++) lineByKey.set(core.key(house.lines[i]), house.lines[i]);
+          let houseBuilt = false;
+          const buildHouseBody = () => {
+            if (houseBuilt) return;
+            houseBuilt = true;
+            detailsNode.append(table(house.lines, base));
+            for (const level of house.levels) {
+              const detail = el("details"); detail.append(el("summary", `${level.level - 1} → ${level.level} 级材料`));
+              let levelBuilt = false;
+              detail.ontoggle = () => {
+                if (!detail.open || levelBuilt) return;
+                levelBuilt = true;
+                detail.append(table(level.materials.filter(row => row.count !== 0).map(row => {
+                  const priceLine = lineByKey.get(core.key(row));
+                  return { ...priceLine, ...row, subtotal: row.count != null && priceLine?.price != null ? core.amount(row.count * priceLine.price) : null };
+                }), base));
+              };
+              detailsNode.append(detail);
+            }
+          };
+          if (detailsNode.open) buildHouseBody();
+          detailsNode.ontoggle = () => {
+            if (detailsNode.open) { roomOpen.add(house.houseRoomHrid); buildHouseBody(); }
+            else roomOpen.delete(house.houseRoomHrid);
+          };
           houses.append(detailsNode);
         }
         results.append(houses.children.length ? houses : el("p", "没有符合条件的已建造房屋。", "asset-empty")); pager.hidden = true;
       } else {
         const lines = valuation.lines.filter(row => (category === "all" || row.category === category) && matches(row) && matchesQuick(row));
-        const filteredKnown = lines.reduce((s, r) => s + (r.subtotal || 0), 0);
-        const filteredUnpriced = lines.filter(r => r.subtotal == null).length;
+        let filteredKnown = 0, filteredUnpriced = 0;
+        for (let i = 0; i < lines.length; i++) {
+          if (lines[i].subtotal == null) filteredUnpriced++;
+          else filteredKnown += lines[i].subtotal;
+        }
         filterSummary.textContent = `筛选 ${lines.length} 项 · 小计 ${money(core.amount(filteredKnown))}${filteredUnpriced ? ` · ${filteredUnpriced} 项未估值` : ""}`;
-        lines.sort((a, b) => sort.value === "name" ? (state.names?.[a.itemHrid] || a.name).localeCompare(state.names?.[b.itemHrid] || b.name, "zh") : sort.value === "missing" && (a.subtotal == null) !== (b.subtotal == null) ? (a.subtotal == null ? -1 : 1) : (b.subtotal ?? -1) - (a.subtotal ?? -1));
+        lines.sort((a, b) => sort.value === "name" ? zhCollator.compare(state.names?.[a.itemHrid] || a.name, state.names?.[b.itemHrid] || b.name) : sort.value === "missing" && (a.subtotal == null) !== (b.subtotal == null) ? (a.subtotal == null ? -1 : 1) : (b.subtotal ?? -1) - (a.subtotal ?? -1));
         const pages = Math.max(1, Math.ceil(lines.length / 100)); page = Math.min(page, pages - 1);
         results.append(lines.length ? table(lines.slice(page * 100, (page + 1) * 100), base) : el("p", "没有符合条件的资产。", "asset-empty"));
         pager.hidden = !lines.length; prev.disabled = page === 0; next.disabled = page >= pages - 1; pageLabel.textContent = `第 ${page + 1} / ${pages} 页 · ${lines.length} 项`;
@@ -3751,7 +4451,7 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
       try {
         const data = await onExport(); const blob = new Blob([JSON.stringify(data)], { type: "application/json" });
         const url = URL.createObjectURL(blob), link = el("a"); link.href = url; link.download = `mwi-assets-${data.scope.server}-${data.scope.characterId}-${Date.now()}.json`;
-        link.click(); root.setTimeout(() => URL.revokeObjectURL(url), 1000); importStatus.textContent = `已导出 ${data.snapshots.length} 条资产快照。`;
+        link.click(); root.setTimeout(() => URL.revokeObjectURL(url), 30000); importStatus.textContent = `已导出 ${data.snapshots.length} 条资产快照。`;
       } catch (e) { importStatus.textContent = `导出失败：${e.message}`; } finally { exportButton.disabled = false; }
     };
     file.onchange = async () => {
@@ -3774,7 +4474,7 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
       element,
       render,
       update(value) { state = value; if (!element.hidden) render(); },
-      destroy() { stopped = true; historyView.destroy(); }
+      destroy() { stopped = true; state = {}; importData = null; cachedValuation = null; roomOpen.clear(); historyView.destroy(); }
     };
   }
   app.assetUI = Object.freeze({ create });
@@ -3786,21 +4486,47 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
   "use strict";
   const app = root.MWILayuAssetsPlugin, { core, store, sampling } = root.MWILayuAssets;
   function create() {
-    let db = null, stopped = false, pending = null, scheduled = 0, currentScope = null;
-    let snapshot = null, config = null, savedAt = null, error = "", live = false, configText = null, preparedRules = null, lastStateKey = "";
-    let signature = "", nativeHost = null, syncPending = false;
+    let db = null, dbOpening = null, stopped = false, pending = null, scheduled = 0, currentScope = null, leased = false;
+    let snapshot = null, config = null, savedAt = null, error = "", live = false, configText = null, preparedRules = null, rulesCheckedAt = 0, lastStateKey = "";
+    let signature = "", nativeHost = null, syncPending = false, validatedImport = null;
     let historyData = null, historyError = "", historyRevision = 0, historyAt = 0, historyPending = null, historyDirty = true;
     let samplingMinutes = sampling.read();
     const ownerId = root.crypto.randomUUID();
     const server = `${/^test\./.test(root.location.hostname) ? "api-test" : "api"}.${root.location.hostname.includes("milkywayidlecn") ? "milkywayidlecn" : "milkywayidle"}.com`;
     let storageUsage = null, usageAt = 0;
-    const names = {}; let namesRevision = 0, namesPending = false, nextNamesAt = 0;
+    const names = {}, attemptedNames = new Set(), retriedNames = new Set();
+    let namesRevision = 0, namesPending = false, nextNamesAt = 0, resolvedNamesKey = "";
     const native = root.MWILayuAssets.nativePrices.create({ decompress: app.wageLZ.decompressFromUTF16, onChange: schedule });
     const view = app.assetUI.create({ onRefresh: refresh, onExport: exportBackup, onImport: importBackup, onSamplingChange: changeSampling });
     const element = view.element;
+    const isClosedDbError = cause => cause?.name === "InvalidStateError" || /closing|closed/i.test(cause?.message || "");
+    function resetDb(target = db) {
+      if (target && db === target) { try { db.close(); } catch (_) {} db = null; }
+    }
+    function attachDb(value) {
+      if (stopped) { value.close(); return null; }
+      db = value;
+      const prevVersionChange = value.onversionchange;
+      value.onversionchange = event => { prevVersionChange?.(event); resetDb(value); };
+      value.onclose = () => resetDb(value);
+      return value;
+    }
+    function ensureDb() {
+      if (db) return Promise.resolve(db);
+      if (stopped) return Promise.resolve(null);
+      if (!dbOpening) {
+        dbOpening = store.open().then(attachDb).catch(cause => {
+          error = `资产保存不可用：${cause.message}。请检查浏览器存储权限并刷新。`;
+          render();
+          return null;
+        }).finally(() => { dbOpening = null; });
+      }
+      return dbOpening;
+    }
 
     function render() {
       if (stopped) return;
+      const nativeCheckedAt = native.checkedAt ? native.checkedAt() : native.state().observedAt;
       const signatureNext = [
         snapshot?.id || "", snapshot?.fingerprint || "", snapshot?.rulesId || "",
         savedAt ?? "", error, live, namesRevision,
@@ -3809,60 +4535,87 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
       ].join("|");
       if (signatureNext === signature) return;
       signature = signatureNext;
-      view.update({ snapshot, config, savedAt, error, live, names, namesRevision, storageUsage, historyData, historyRevision, historyError, samplingMinutes, loadHistoryEntry });
+      view.update({ snapshot, config, savedAt, error, live, names, namesRevision, nativeCheckedAt, storageUsage, historyData, historyRevision, historyError, samplingMinutes, loadHistoryEntry });
     }
 
-    const ready = store.open().then(value => {
-      if (stopped) { value.close(); return null; } db = value; return value;
-    }).catch(cause => { error = `资产保存不可用：${cause.message}。请检查浏览器存储权限并刷新。`; render(); return null; });
+    ensureDb();
 
     async function loadHistory(force = false) {
       if (historyPending) { if (force) { await historyPending; return loadHistory(true); } return historyPending; }
-      if (stopped || !db || !currentScope || element.hidden || !force && (!historyDirty || Date.now() - historyAt < 60000)) return;
+      const activeDb = await ensureDb();
+      if (stopped || !activeDb || !currentScope || element.hidden || !force && (!historyDirty || Date.now() - historyAt < 60000)) return;
       const scope = currentScope; historyAt = Date.now(); historyDirty = false;
       const showProgress = result => {
         if (!stopped && currentScope === scope) { historyData = result; historyError = ""; historyRevision++; render(); }
       };
-      historyPending = store.readHistory(db, scope, { summaries: true, cancelled: () => stopped || currentScope !== scope,
+      historyPending = store.readHistory(activeDb, scope, { summaries: true, cancelled: () => stopped || currentScope !== scope,
         onProgress: showProgress }).then(result => {
         if (!stopped && currentScope === scope) { historyData = result; historyError = ""; historyRevision++; render(); }
       }).catch(cause => {
-        if (!stopped && currentScope === scope && cause.name !== "AbortError") { historyError = `历史记录读取失败：${cause.message}，请重新采集后重试。`; historyDirty = true; render(); }
+        if (isClosedDbError(cause)) resetDb(activeDb);
+        if (!stopped && currentScope === scope && cause.name !== "AbortError") { historyError = `历史记录读取失败：${cause.message}，请重新采集后重试。`; historyDirty = true; historyAt = 0; render(); }
       }).finally(() => { historyPending = null; if (!stopped && currentScope !== scope) loadHistory(true); });
       return historyPending;
     }
 
     async function loadHistoryEntry(id) {
-      if (!db || !currentScope || stopped) throw new Error("当前角色不可用");
-      const scope = currentScope, entry = await store.readSnapshot(db, scope, id);
+      const activeDb = await ensureDb();
+      if (!activeDb || !currentScope || stopped) throw new Error("当前角色不可用");
+      const scope = currentScope;
+      let entry;
+      try { entry = await store.readSnapshot(activeDb, scope, id); }
+      catch (cause) {
+        if (!isClosedDbError(cause)) throw cause;
+        resetDb(activeDb);
+        const reopened = await ensureDb();
+        if (!reopened || stopped || currentScope !== scope) throw cause;
+        entry = await store.readSnapshot(reopened, scope, id);
+      }
       if (stopped || currentScope !== scope) throw new Error("角色已切换，请重新选择记录");
       return entry;
     }
 
     async function loadSaved(withHistory = true) {
-      if (syncPending || !db || !currentScope || stopped) return;
+      const activeDb = await ensureDb();
+      if (syncPending || !activeDb || !currentScope || stopped) return;
       syncPending = true;
       const scope = currentScope;
       try {
-        const result = await store.readLatest(db, scope);
-        if (!stopped && currentScope === scope && result && (!snapshot || result.observedAt >= snapshot.observedAt)) {
-          if (snapshot?.id !== result.snapshot.id) { live = false; lastStateKey = ""; }
-          snapshot = result.snapshot; config = result.config; savedAt = result.snapshot.observedAt; render();
+        const result = await store.readLatest(activeDb, scope);
+        if (!stopped && currentScope === scope && result) {
+          if (!snapshot || result.observedAt >= snapshot.observedAt) {
+            if (snapshot?.id !== result.snapshot.id) { live = false; lastStateKey = ""; }
+            snapshot = result.snapshot; config = result.config; savedAt = result.snapshot.observedAt; render();
+          } else if (!savedAt || result.snapshot.observedAt > savedAt) {
+            savedAt = result.snapshot.observedAt; render();
+          }
         }
-      } catch (cause) { error = `资产同步失败：${cause.message}`; render(); }
+      } catch (cause) {
+        if (isClosedDbError(cause)) resetDb(activeDb);
+        error = `资产同步失败：${cause.message}`; render();
+      }
       finally { syncPending = false; if (withHistory) loadHistory(); }
     }
 
-    const connection = store.connect(() => { historyDirty = true; loadSaved(); });
+    const connection = store.connect(() => { historyDirty = true; historyAt = 0; loadSaved(); });
 
-    async function readRules() {
+    async function readRules(force = false) {
+      // Real game initClientData is ~1 MB compressed; cache reads across ticks while small test fixtures re-read directly.
+      if (!force && preparedRules && configText && configText.length > 8192 && Date.now() - rulesCheckedAt < 300000) {
+        return preparedRules;
+      }
       const raw = root.localStorage.getItem("initClientData") || "";
+      rulesCheckedAt = Date.now();
       if (raw !== configText || !preparedRules) {
         if (!raw) throw new Error("尚未收到游戏物品与房屋配置");
         const parsed = JSON.parse(raw.trimStart().startsWith("{") ? raw : app.wageLZ.decompressFromUTF16(raw) || raw);
         const fixedPrices = Object.fromEntries(Object.keys(parsed.itemDetailMap || {}).filter(hrid => /^\/items\/trainee_[a-z0-9_]+_charm$/.test(hrid)).map(hrid => [hrid, 250000]));
         const cleanRules = core.rules({ ...parsed, fixedPrices });
-        preparedRules = { id: await core.digest(cleanRules), data: cleanRules };
+        const nextId = await core.digest(cleanRules);
+        if (preparedRules && preparedRules.id !== nextId) {
+          attemptedNames.clear(); retriedNames.clear(); resolvedNamesKey = ""; nextNamesAt = 0;
+        }
+        preparedRules = { id: nextId, data: cleanRules };
         configText = raw;
       }
       return preparedRules;
@@ -3870,12 +4623,38 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
 
     function resolveNames() {
       if (!snapshot || !config || namesPending || Date.now() < nextNamesAt) return;
-      const missing = core.references(snapshot, config).map(row => row.itemHrid).filter(hrid => !names[hrid]);
-      if (!missing.length) return;
+      const currentKey = `${snapshot.fingerprint}|${snapshot.rulesId}`;
+      if (currentKey === resolvedNamesKey) return;
+      const missing = [], seen = new Set();
+      for (const row of core.references(snapshot, config)) {
+        const hrid = row.itemHrid;
+        if (!names[hrid] && !attemptedNames.has(hrid) && !seen.has(hrid)) {
+          seen.add(hrid);
+          missing.push(hrid);
+        }
+      }
+      if (!missing.length) { resolvedNamesKey = currentKey; return; }
+      const batch = missing.slice(0, 1000);
       namesPending = true; nextNamesAt = Date.now() + 30000;
-      app.gameBridge.itemNames([...new Set(missing)].slice(0, 1000)).then(found => {
-        if (!stopped && found && Object.keys(found).length) { Object.assign(names, found); namesRevision++; render(); }
+      app.gameBridge.itemNames(batch).then(found => {
+        if (stopped) return;
+        if (found && Object.keys(found).length) {
+          for (let i = 0; i < batch.length; i++) attemptedNames.add(batch[i]);
+          Object.assign(names, found); namesRevision++; render();
+        } else {
+          for (let i = 0; i < batch.length; i++) {
+            const hrid = batch[i];
+            if (retriedNames.has(hrid)) attemptedNames.add(hrid);
+            else retriedNames.add(hrid);
+          }
+        }
       }).catch(() => {}).finally(() => { namesPending = false; });
+    }
+
+    function refreshStorageUsage() {
+      if (!root.navigator?.storage?.estimate || Date.now() - usageAt <= 60000) return;
+      usageAt = Date.now();
+      root.navigator.storage.estimate().then(value => { if (!stopped && Number.isFinite(value.usage) && value.quota > 0) { storageUsage = value; render(); } }).catch(() => {});
     }
 
     async function capture(force = false) {
@@ -3883,35 +4662,37 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
       if (pending) { if (!force) return pending; await pending; return capture(true); }
       samplingMinutes = sampling.read();
       pending = (async () => {
+        let activeDb = null;
         try {
           const response = await app.gameBridge.request({ action: "asset-state" });
           if (stopped) return;
           if (!response.accepted || !response.assetState) {
             currentScope = null; snapshot = null; config = null; savedAt = null; live = false; lastStateKey = "";
             historyData = null; historyRevision++; historyError = ""; historyAt = 0; historyDirty = true;
+            attemptedNames.clear(); retriedNames.clear(); resolvedNamesKey = ""; nextNamesAt = 0;
             error = "尚未读取到当前角色，请进入游戏后重试。"; render(); return;
           }
           const state = response.assetState, nextScope = core.scope({ server, characterId: state.characterId });
           if (!currentScope || currentScope.server !== nextScope.server || currentScope.characterId !== nextScope.characterId) {
             currentScope = nextScope; snapshot = null; config = null; savedAt = null; live = false; lastStateKey = ""; error = "";
             historyData = null; historyRevision++; historyError = ""; historyAt = 0; historyDirty = true;
+            attemptedNames.clear(); retriedNames.clear(); resolvedNamesKey = ""; nextNamesAt = 0;
             render();
           }
-          await ready;
+          activeDb = await ensureDb();
           if (stopped) return;
-          if (!snapshot && db) await loadSaved(false);
-          if (db && !force && !await store.lease(db, ownerId, currentScope)) { await loadSaved(); resolveNames(); return; }
+          if (!snapshot && activeDb) await loadSaved(false);
           native.readGameCache();
           if (stopped) return;
-          const nextRules = await readRules(), nextConfig = nextRules.data, quotes = {}, nativeMarket = native.state();
+          const nextRules = await readRules(force), nextConfig = nextRules.data, quotes = {}, nativeMarket = native.state();
           if (stopped) return;
           if (!nativeMarket.observedAt && snapshot?.nativeMarket?.observedAt) {
             live = false; lastStateKey = "";
             error = nativeMarket.error ? `游戏原生价格更新失败：${nativeMarket.error}，显示上次记录。` : "正在更新游戏原生价格，先显示上次记录。";
             render(); resolveNames(); loadHistory(); return;
           }
-          const dueToSave = Boolean(db && nativeMarket.observedAt && (!savedAt || Date.now() - savedAt >= samplingMinutes * 60000));
-          const nextStateKey = JSON.stringify([currentScope, state.items, state.rooms, state.listings, state.abilities, state.shrines, nativeMarket.version, nativeMarket.observedAt, nativeMarket.error, nextRules.id, Boolean(db)]);
+          const dueToSave = Boolean(activeDb && nativeMarket.observedAt && (!savedAt || Date.now() - savedAt >= samplingMinutes * 60000));
+          const nextStateKey = JSON.stringify([currentScope, state.items, state.rooms, state.listings, state.abilities, state.shrines, nativeMarket.version, nativeMarket.observedAt, nativeMarket.error, nextRules.id, Boolean(activeDb)]);
           if (!force && live && snapshot && nextStateKey === lastStateKey && !dueToSave) {
             resolveNames(); loadHistory(); return;
           }
@@ -3921,19 +4702,25 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
           const prepared = await store.prepare({ schema: 4, ...currentScope, ...state, quotes, nativeMarket }, nextConfig, nextRules);
           if (stopped) return;
           snapshot = prepared.record; config = prepared.config.data; live = true; lastStateKey = nextStateKey;
-          error = db ? (nativeMarket.error ? `游戏原生价格更新失败：${nativeMarket.error}，保留已验证价格。` : !nativeMarket.observedAt ? "正在读取游戏原生价格，缺价资产暂不估值。" : "") : "资产当前仅在内存中，保存不可用；请检查存储权限并刷新。";
+          error = activeDb ? (nativeMarket.error ? `游戏原生价格更新失败：${nativeMarket.error}，保留已验证价格。` : !nativeMarket.observedAt ? "正在读取游戏原生价格，缺价资产暂不估值。" : "") : "资产当前仅在内存中，保存不可用；请检查存储权限并刷新。";
           render();
-          if (db && nativeMarket.observedAt) {
-            const result = await store.savePrepared(db, prepared, false, { intervalMs: samplingMinutes * 60000, force });
-            savedAt = result.savedAt ?? null;
-            if (result.saved) { historyDirty = true; connection.announce(); }
-            if (root.navigator?.storage?.estimate && Date.now() - usageAt > 60000) {
-              usageAt = Date.now();
-              root.navigator.storage.estimate().then(value => { if (!stopped && Number.isFinite(value.usage) && value.quota > 0) { storageUsage = value; render(); } }).catch(() => {});
+          if (activeDb && nativeMarket.observedAt && (force || dueToSave)) {
+            const canWrite = force || await store.lease(activeDb, ownerId, currentScope);
+            if (canWrite) {
+              if (!force) leased = true;
+              const result = await store.savePrepared(activeDb, prepared, false, { intervalMs: samplingMinutes * 60000, force });
+              savedAt = result.savedAt ?? null;
+              if (result.saved) { historyDirty = true; historyAt = 0; connection.announce(); }
+              refreshStorageUsage();
+            } else {
+              await loadSaved(false);
             }
+          } else if (!element.hidden) {
+            refreshStorageUsage();
           }
           render(); resolveNames(); loadHistory();
         } catch (cause) {
+          if (isClosedDbError(cause)) resetDb(activeDb);
           live = false; lastStateKey = "";
           error = `资产采集或保存失败：${cause.message}。请点击重新采集；已有保存记录不会被删除。`;
           await loadSaved(); render();
@@ -3950,23 +4737,53 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
     function changeSampling(minutes) {
       samplingMinutes = sampling.save(minutes); render(); schedule();
     }
-    function syncSampling(event) {
+    function syncStorage(event) {
+      if (event.key === "initClientData" || event.key === null) rulesCheckedAt = 0;
       if (event.key === sampling.key || event.key === null) { samplingMinutes = sampling.read(); render(); schedule(); }
     }
     async function refresh() { await native.refresh(); await capture(true); await loadHistory(true); }
     async function exportBackup() {
-      await ready;
-      if (!db || !currentScope) throw new Error("暂无可导出的已保存角色数据");
-      return store.exportData(db, currentScope);
+      const activeDb = await ensureDb();
+      if (!activeDb || !currentScope) throw new Error("暂无可导出的已保存角色数据");
+      try { return await store.exportData(activeDb, currentScope); }
+      catch (cause) {
+        if (!isClosedDbError(cause)) throw cause;
+        resetDb(activeDb);
+        const reopened = await ensureDb();
+        if (!reopened) throw cause;
+        return store.exportData(reopened, currentScope);
+      }
     }
     async function importBackup(data, apply) {
-      await ready;
-      if (!db) throw new Error("资产数据库不可用，请刷新后重试");
-      if (!apply) { const result = await store.validateImport(data); return { ...result.owner, count: result.prepared.length }; }
-      const result = await store.importData(db, data); connection.announce(); await loadSaved(); await loadHistory(true); return result;
+      const activeDb = await ensureDb();
+      if (!activeDb) throw new Error("资产数据库不可用，请刷新后重试");
+      if (!apply) {
+        validatedImport = null;
+        const result = await store.validateImport(data);
+        validatedImport = { data, result };
+        return { ...result.owner, count: result.prepared.length };
+      }
+      const cached = validatedImport && validatedImport.data === data ? validatedImport.result : null;
+      validatedImport = null;
+      let result;
+      try { result = await store.importData(activeDb, data, cached); }
+      catch (cause) {
+        if (!isClosedDbError(cause)) throw cause;
+        resetDb(activeDb);
+        const reopened = await ensureDb();
+        if (!reopened) throw cause;
+        result = await store.importData(reopened, data, cached);
+      }
+      historyDirty = true; historyAt = 0;
+      connection.announce(); await loadSaved(); await loadHistory(true); return result;
     }
 
-    const panel = { element, resumeNative() { element.hidden = false; }, hideNative() { element.hidden = true; }, openNative() { element.hidden = false; view.render(); capture(); loadHistory(); },
+    const panel = { element, resumeNative() { element.hidden = false; }, hideNative() { element.hidden = true; }, openNative() {
+      element.hidden = false; view.render();
+      const priceAt = native.checkedAt ? native.checkedAt() : native.state().observedAt;
+      if (!priceAt || Date.now() - priceAt >= 60000) native.refresh().finally(schedule);
+      capture(); loadHistory();
+    },
       mountNative(host) { nativeHost = host; element.hidden = true; host.append(element); },
       isNativeMounted() { return element.isConnected && element.parentElement === nativeHost; },
       restoreOverlay() { nativeHost = null; element.hidden = true; root.document.body.append(element); }, disableFallback() {}, enableFallback() {}, open() {} };
@@ -3976,18 +4793,23 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
       isOwnedPanel: node => node?.id === "mwi-assets-panel" });
     sidebar.start();
     root.document.addEventListener("mwi-assets:observe:v1", schedule);
-    root.addEventListener("storage", syncSampling);
-    const interval = root.setInterval(capture, 5000);
-    const priceInterval = root.setInterval(() => native.refresh().finally(schedule), 60000);
+    root.addEventListener("storage", syncStorage);
+    const interval = root.setInterval(schedule, 5000);
+    const priceInterval = root.setInterval(() => {
+      if (element.hidden && savedAt && Date.now() - savedAt < Math.max(0, samplingMinutes * 60000 - 60000)) return;
+      native.refresh().finally(schedule);
+    }, 60000);
     native.refresh().finally(schedule);
     capture();
     return { schedule, capture, destroy() {
       stopped = true; root.clearTimeout(scheduled); root.clearInterval(interval); root.clearInterval(priceInterval);
       root.document.removeEventListener("mwi-assets:observe:v1", schedule);
-      root.removeEventListener("storage", syncSampling);
+      root.removeEventListener("storage", syncStorage);
+      validatedImport = null; preparedRules = null; configText = null;
+      attemptedNames.clear(); retriedNames.clear();
       native.destroy(); connection.close(); sidebar.destroy(); view.destroy(); element.remove();
       Promise.allSettled([pending, historyPending]).finally(async () => {
-        if (db) { try { if (currentScope) await store.lease(db, ownerId, currentScope, Date.now(), true); } finally { db.close(); } }
+        if (db) { try { if (leased && currentScope) await store.lease(db, ownerId, currentScope, Date.now(), true); } catch (_) {} finally { resetDb(db); } }
       });
     } };
   }
@@ -4019,6 +4841,55 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
     }
     return result;
   }
+  var KNOWN_HRIDS = {},
+    UNIQUE_TO_BUFF = {};
+  for (const [u, k, base, step] of [
+    ["experience", "experience", 0.2, 0.005],
+    ["combat", "combat_drop_quantity", 0.2, 0.005],
+    ["gathering", "gathering_quantity", 0.2, 0.005],
+    ["production", "production_efficiency", 0.14, 0.003],
+    ["enhancing", "enhancing_speed", 0.2, 0.005]
+  ]) {
+    const hrid = (KNOWN_HRIDS[k] = "/community_buff_types/" + k);
+    UNIQUE_TO_BUFF["/buff_uniques/" + u + "_community_buff"] = { hrid, base, step };
+  }
+  var ALLOWED_SLOTS = new Set(
+    "head,body,legs,feet,hands,weapon,off_hand,pouch,back,neck,earrings,ring,charm".split(",")
+  );
+  var ks = new Set([...ALLOWED_SLOTS, "trinket"]);
+  var MONSTER_TAILS =
+    "cyclops,dryad,frost_sniper,giant_mantis,giant_scorpion,mimic,pyre_hunter,salamander,shadow_archer,siren".split(
+      ","
+    );
+  var upgradeFieldMap =
+    "damage:CombatDamage,attack_speed:AttackSpeed,cast_speed:CastSpeed,critical_rate:CriticalRate,experience:Experience"
+      .split(",")
+      .map((p) => {
+        const [k, f] = p.split(":");
+        return [k, "labyrinth" + f + "Level"];
+      });
+  var TIER_KEYS = "beginner,novice,adept,veteran,elite,champion".split(",");
+  var achTierSet = new Set(TIER_KEYS);
+  var achRe = /^\/buff_uniques\/achievement_(beginner|novice|adept|veteran|elite|champion)_/;
+  var shRe = /^\/guild_buffs\/([a-z0-9_]+)_(?:combat|skilling)$/;
+  var shaK = (() => {
+    const k = [];
+    for (let n = 2; k.length < 64; n++) {
+      let p = 1;
+      for (let d = 2; d * d <= n; d++)
+        if (n % d === 0) {
+          p = 0;
+          break;
+        }
+      if (p) k.push(Math.floor((Math.cbrt(n) % 1) * 4294967296));
+    }
+    return k;
+  })();
+  var mEnc = mEnc || null,
+    mFib = mFib || null,
+    mNod = mNod || null,
+    mPrf = mPrf || new Map();
+
   function plannerCharacterName(character) {
     return (
       [
@@ -4050,10 +4921,7 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
     const host = String(location.hostname || "")
       .toLowerCase()
       .replace(/^www\./, "");
-    if (
-      location.protocol !== "https:" ||
-      !["milkywayidle.com", "milkywayidlecn.com", "test.milkywayidle.com", "test.milkywayidlecn.com"].includes(host)
-    )
+    if (location.protocol !== "https:" || !/^(?:test\.)?milkywayidle(?:cn)?\.com$/.test(host))
       throw Error(english ? "Open this bookmark on a Milky Way Idle game page." : "请在银河奶牛游戏页面读取。");
     const doc = pageWindow.document || document;
     const characterOf = (s) => s?.character ?? s?.characterDTO ?? s?.characterInfo;
@@ -4068,12 +4936,26 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
         : null;
     };
     let state;
-    for (const node of doc.querySelectorAll('[class*="GamePage_gamePage"], [class^="GamePage"]')) {
-      for (let f of gameFibers(node)) {
-        for (let depth = 0; f && depth < 64; depth++, f = f.return) if ((state = valid(f))) break;
+    const cf = mFib?.deref?.();
+    if (cf && !(mNod?.deref?.()?.isConnected === true && (state = valid(cf)))) mFib = mNod = null;
+    const cache = (f, n) => {
+      if (typeof WeakRef < "u" && n?.isConnected === true) {
+        mFib = new WeakRef(f);
+        mNod = new WeakRef(n);
+      }
+    };
+    if (!state) {
+      for (const node of doc.querySelectorAll('[class*="GamePage_gamePage"], [class^="GamePage"]')) {
+        for (let f of gameFibers(node)) {
+          for (let depth = 0; f && depth < 64; depth++, f = f.return)
+            if ((state = valid(f))) {
+              cache(f, node);
+              break;
+            }
+          if (state) break;
+        }
         if (state) break;
       }
-      if (state) break;
     }
     for (const game of state ? [] : [pageWindow.mwiHelper?.game, pageWindow.mwi?.game]) {
       state = valid({ stateNode: { state: game?.state ?? game } });
@@ -4086,17 +4968,23 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
       const queue = [
         ...gameFibers(root),
         rawRoot?._reactRootContainer,
-        rawRoot?._reactRootContainer?._internalRoot,
-        ...Array.from(doc.querySelectorAll("div"), (el) => (el?.wrappedJSObject || el)?._reactRootContainer).filter(
-          Boolean
-        )
-      ];
-      while (queue.length && seen.size < 50000) {
-        const f = queue.pop();
+        rawRoot?._reactRootContainer?._internalRoot
+      ].filter(Boolean);
+      if (!queue.length && doc.querySelectorAll) {
+        for (const el of doc.querySelectorAll("div")) {
+          const c = (el?.wrappedJSObject || el)?._reactRootContainer;
+          if (c) queue.push(c);
+        }
+      }
+      for (let i = 0; i < queue.length && seen.size < 50000; i++) {
+        const f = queue[i];
         if (!f || seen.has(f)) continue;
         seen.add(f);
-        if ((state = valid(f))) break;
-        queue.push(f.child, f.sibling, f.current, f.stateNode?.current);
+        if ((state = valid(f))) {
+          cache(f, root);
+          break;
+        }
+        for (const n of [f.child, f.sibling, f.current, f.stateNode?.current]) if (n) queue.push(n);
       }
     }
     if (!state)
@@ -4131,20 +5019,6 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
       if (typeof v === "number" && Number.isFinite(v)) return v;
       if (typeof v === "string" && /^\d+(?:\.\d+)?$/.test(v.trim())) return Number(v.trim());
       return null;
-    };
-    const KNOWN_HRIDS = {
-      experience: "/community_buff_types/experience",
-      combat_drop_quantity: "/community_buff_types/combat_drop_quantity",
-      gathering_quantity: "/community_buff_types/gathering_quantity",
-      production_efficiency: "/community_buff_types/production_efficiency",
-      enhancing_speed: "/community_buff_types/enhancing_speed"
-    };
-    const UNIQUE_TO_BUFF = {
-      "/buff_uniques/experience_community_buff": { hrid: KNOWN_HRIDS.experience, base: 0.2, step: 0.005 },
-      "/buff_uniques/combat_community_buff": { hrid: KNOWN_HRIDS.combat_drop_quantity, base: 0.2, step: 0.005 },
-      "/buff_uniques/gathering_community_buff": { hrid: KNOWN_HRIDS.gathering_quantity, base: 0.2, step: 0.005 },
-      "/buff_uniques/production_community_buff": { hrid: KNOWN_HRIDS.production_efficiency, base: 0.14, step: 0.003 },
-      "/buff_uniques/enhancing_community_buff": { hrid: KNOWN_HRIDS.enhancing_speed, base: 0.2, step: 0.005 }
     };
     const byHrid = new Map();
     const record = (rawHrid, level, expireTime = null) => {
@@ -4182,7 +5056,8 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
       }
     }
 
-    const actMap = state?.communityActionTypeBuffsMap || state?.communityActionTypeBuffs;
+    const actMap =
+      state?.communityActionTypeBuffsDict || state?.communityActionTypeBuffsMap || state?.communityActionTypeBuffs;
     if (actMap) {
       for (const [, list] of gameEntries(actMap, true)) {
         for (const b of Array.isArray(list) ? list : []) {
@@ -4203,13 +5078,11 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
     }
 
     let mooPass = null;
-    const mpMap = state?.mooPassActionTypeBuffsMap || state?.mooPassBuffsMap;
-    if (mpMap != null) {
-      const vals = gameEntries(mpMap, true).map(([, v]) => v);
-      mooPass = vals.some((list) => Array.isArray(list) && list.length > 0);
-    }
+    const mpMap = state?.mooPassActionTypeBuffsDict || state?.mooPassActionTypeBuffsMap || state?.mooPassBuffsMap;
+    if (mpMap != null) mooPass = gameEntries(mpMap, true).some(([, v]) => Array.isArray(v) && v.length > 0);
+    if (mooPass === null && Array.isArray(state?.mooPassBuffs)) mooPass = state.mooPassBuffs.length > 0;
     if (mooPass === null) {
-      for (const src of [state, character, state?.user, state?.account]) {
+      for (const src of [state, state?.characterInfo, character, state?.user, state?.account]) {
         const exp = src?.mooPassExpireTime || src?.mooPassExpiresAt;
         if (typeof exp === "string" && exp) {
           const ts = Date.parse(exp);
@@ -4224,15 +5097,14 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
       }
     }
 
-    if (
-      (byHrid.size === 0 || mooPass === null) &&
-      typeof document !== "undefined" &&
-      typeof document.querySelectorAll === "function"
-    ) {
-      const icons = document.querySelectorAll("svg use[href], svg use[xlink\\:href]") || [];
+    const doc = pageWindow.document || (typeof document < "u" ? document : null);
+    if ((byHrid.size === 0 || mooPass === null) && doc?.querySelectorAll) {
+      const icons =
+        doc.querySelectorAll('[class*="Header_"] svg use,[class*="Buff"] svg use,[class*="buff"] svg use') || [];
       for (const useEl of icons) {
         if (typeof useEl?.getAttribute !== "function") continue;
         const href = String(useEl.getAttribute("href") || useEl.getAttribute("xlink:href") || "");
+        if (!href) continue;
         const container =
           (typeof useEl.closest === "function" &&
             useEl.closest('[class*="Buff"], [class*="buff"], [class*="Header_"]')) ||
@@ -4358,9 +5230,6 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
     if (!source || typeof source !== "object") return undefined;
     const ca = "/action_types/combat";
     const lv = new Map((abilities || []).map((r) => [r.abilityHrid, r.level]));
-    const ks = new Set(
-      "head,body,legs,feet,hands,weapon,off_hand,pouch,back,neck,earrings,ring,charm,trinket".split(",")
-    );
     const best = new Map();
     for (const { itemHrid: h, itemLocationHrid: l, enhancementLevel: e, count: c } of items) {
       if (c > 0 && !String(l).includes("market")) best.set(h, Math.max(best.get(h) || 0, e || 0));
@@ -4377,7 +5246,7 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
     const rr = gameEntries(source),
       doc = pageWindow.document || document,
       da = "data-loadout-id";
-    const dm = !rr.some(([, e]) => ord(e) !== undefined) && doc?.querySelectorAll ? new Map() : null;
+    const dm = rr.length > 1 && !rr.some(([, e]) => ord(e) !== undefined) && doc?.querySelectorAll ? new Map() : null;
     if (dm)
       for (const el of doc.querySelectorAll("[" + da + "]")) {
         const i = +(el.getAttribute?.(da) ?? el.dataset?.loadoutId);
@@ -4446,13 +5315,6 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
   }
 
   function extractLabyrinthProfile(state, character, items, abilities) {
-    const MONSTER_TAILS =
-      "cyclops,dryad,frost_sniper,giant_mantis,giant_scorpion,mimic,pyre_hunter,salamander,shadow_archer,siren".split(
-        ","
-      );
-    const ALLOWED_SLOTS = new Set(
-      "head,body,legs,feet,hands,weapon,off_hand,pouch,back,neck,earrings,ring,charm".split(",")
-    );
     const num = (v) => {
       if (typeof v === "number" && Number.isFinite(v)) return v;
       if (typeof v === "string" && /^[+-]?\d+(?:\.\d+)?$/.test(v.trim())) return Number(v.trim());
@@ -4483,13 +5345,6 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
       critical_rate: 0,
       experience: 0
     };
-    const upgradeFieldMap = [
-      ["damage", "labyrinthCombatDamageLevel"],
-      ["attack_speed", "labyrinthAttackSpeedLevel"],
-      ["cast_speed", "labyrinthCastSpeedLevel"],
-      ["critical_rate", "labyrinthCriticalRateLevel"],
-      ["experience", "labyrinthExperienceLevel"]
-    ];
     for (const [key, field] of upgradeFieldMap) {
       const val = clampUpgrade(info?.[field] ?? character?.[field]);
       if (val !== null) {
@@ -4520,7 +5375,7 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
     let coffeeCrate = "";
     let foodCrate = "";
     let cratesDetected = false;
-    if (!runActive && hasSettingCrates) {
+    if (hasSettingCrates && (!runActive || !hasLabCrates)) {
       coffeeCrate = String(setting.labyrinthCoffeeCrateHrid || "");
       foodCrate = String(setting.labyrinthFoodCrateHrid || "");
       cratesDetected = true;
@@ -4530,18 +5385,13 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
       foodCrate = String(lab.foodCrateItemHrid || "");
       cratesDetected = true;
       if (coffeeCrate || foodCrate) detected = true;
-    } else if (hasSettingCrates) {
-      coffeeCrate = String(setting.labyrinthCoffeeCrateHrid || "");
-      foodCrate = String(setting.labyrinthFoodCrateHrid || "");
-      cratesDetected = true;
-      detected = true;
     }
     const crates = { coffee: coffeeCrate, food: foodCrate };
 
     const maxEnhByItem = new Map();
     for (const it of Array.isArray(items) ? items : []) {
-      if (!it?.itemHrid || !(Number(it.count) > 0)) continue;
-      const enh = Math.max(0, Math.floor(Number(it.enhancementLevel || 0)));
+      if (!it?.itemHrid || !(Number(it.count) > 0) || String(it.itemLocationHrid || "").includes("market")) continue;
+      const enh = Math.max(0, Math.min(20, Math.floor(Number(it.enhancementLevel || 0))));
       const prev = maxEnhByItem.get(it.itemHrid);
       if (prev === undefined || enh > prev) maxEnhByItem.set(it.itemHrid, enh);
     }
@@ -4576,6 +5426,7 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
     const skipThresholds = {};
 
     if (setting) {
+      let curAb = null;
       for (const tail of MONSTER_TAILS) {
         const monsterHrid = "/monsters/" + tail;
         const suffix = toPascal(tail);
@@ -4598,6 +5449,7 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
         detected = true;
         if (!rawLoadout) continue;
         const equipment = {};
+        let th = false;
         for (const [locKey, rawRef] of gameEntries(rawLoadout.wearableMap, true)) {
           const parsed = parseGameWearable(rawRef);
           if (!parsed || typeof parsed.itemHrid !== "string" || !parsed.itemHrid) continue;
@@ -4606,23 +5458,35 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
             .replace(/^\/item_locations\//, "")
             .replace(/^\/equipment_types\//, "");
           const slot = rawSlot === "main_hand" || rawSlot === "two_hand" ? "weapon" : rawSlot;
-          if (!ALLOWED_SLOTS.has(slot)) continue;
+          if (!ALLOWED_SLOTS.has(slot) || (slot === "weapon" && th)) continue;
           const enh = rawLoadout.useExactEnhancement
             ? parsed.enhancementLevel
             : (maxEnhByItem.get(parsed.itemHrid) ?? parsed.enhancementLevel);
-          equipment[slot] = { itemHrid: parsed.itemHrid, enhancementLevel: Math.max(0, Math.floor(enh)) };
+          equipment[slot] = { itemHrid: parsed.itemHrid, enhancementLevel: Math.max(0, Math.min(20, Math.floor(enh))) };
+          if (rawSlot === "two_hand") th = true;
         }
-        const abMap = rawLoadout.abilityMap || {};
+        if (th) delete equipment.off_hand;
+        const rawAbMap = rawLoadout.abilityMap || {};
+        const useCurrentAbilities = rawLoadout.actionTypeHrid === "" && gameEntries(rawAbMap, true).length === 0;
+        if (useCurrentAbilities && !curAb) {
+          curAb = {};
+          const rawCur = state?.characterAbilityMap ?? state?.characterAbilityDict ?? state?.characterAbilities;
+          for (const [, v] of gameEntries(rawCur, true)) {
+            const sn = Number(v?.slotNumber || 0);
+            if (sn >= 1 && sn <= 5 && v?.abilityHrid) curAb[sn] = String(v.abilityHrid);
+          }
+        }
+        const abMap = useCurrentAbilities ? curAb : rawAbMap;
         const abList = [];
         for (let slot = 1; slot <= 5; slot += 1) {
-          const abHrid = String(abMap[slot] || abMap[String(slot)] || "");
+          const abHrid = String(gameEntry(abMap, slot) || "");
           if (!abHrid) {
             abList.push({ abilityHrid: "", level: 1 });
           } else {
             abList.push({ abilityHrid: abHrid, level: abilityLevelByHrid.get(abHrid) || 1 });
           }
         }
-        const rawTrigMap = rawLoadout.abilityCombatTriggersMap;
+        const rawTrigMap = useCurrentAbilities ? null : rawLoadout.abilityCombatTriggersMap;
         const rawTrigEntries = gameEntries(rawTrigMap, true);
         const triggerMap = {};
         if (rawTrigEntries.length > 0) {
@@ -4668,7 +5532,6 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
   }
 
   function extractCharacterAchievements(state, character) {
-    const TIER_KEYS = ["beginner", "novice", "adept", "veteran", "elite", "champion"];
     const achievements = {};
     const achievementTiers = {};
     let foundAnySource = false;
@@ -4681,6 +5544,8 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
       state?.achievementMap,
       character?.achievements
     ];
+    const isDone = (o) =>
+      o?.isCompleted === true || o?.completed === true || Boolean(o?.completedTime || o?.completedAt);
     for (const src of sources) {
       if (!src) continue;
       foundAnySource = true;
@@ -4690,9 +5555,7 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
             achievements[item] = true;
           } else if (item && typeof item === "object") {
             const hrid = String(item.achievementHrid || item.hrid || "");
-            const done =
-              item.isCompleted === true || item.completed === true || Boolean(item.completedTime || item.completedAt);
-            if (hrid.startsWith("/achievements/") && done) achievements[hrid] = true;
+            if (hrid.startsWith("/achievements/") && isDone(item)) achievements[hrid] = true;
           }
         }
       } else {
@@ -4701,8 +5564,7 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
             if (String(k).startsWith("/achievements/")) achievements[String(k)] = true;
           } else if (v && typeof v === "object") {
             const hrid = String(v.achievementHrid || v.hrid || k || "");
-            const done = v.isCompleted === true || v.completed === true || Boolean(v.completedTime || v.completedAt);
-            if (hrid.startsWith("/achievements/") && done) achievements[hrid] = true;
+            if (hrid.startsWith("/achievements/") && isDone(v)) achievements[hrid] = true;
           }
         }
       }
@@ -4715,7 +5577,7 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
       for (const [, list] of gameEntries(buffMap, true)) {
         for (const b of Array.isArray(list) ? list : []) {
           const u = String(b?.uniqueHrid || "");
-          const m = u.match(/^\/buff_uniques\/achievement_(beginner|novice|adept|veteran|elite|champion)_/);
+          const m = achRe.exec(u);
           if (m) achievementTiers[m[1]] = true;
         }
       }
@@ -4729,7 +5591,7 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
         const tail = String(v?.achievementTierHrid || v?.tierHrid || k || "")
           .replace(/^\/achievement_tiers\//, "")
           .toLowerCase();
-        if (!TIER_KEYS.includes(tail)) continue;
+        if (!achTierSet.has(tail)) continue;
         if (v === true || v === 1 || v?.isCompleted === true || v?.completed === true || v?.enabled === true) {
           achievementTiers[tail] = true;
         }
@@ -4748,23 +5610,14 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
   function mwiSha256Hex(input) {
     const str = String(input ?? "");
     let bytes;
-    if (typeof TextEncoder === "function") {
-      bytes = new TextEncoder().encode(str);
+    if (typeof TextEncoder < "u") {
+      bytes = (mEnc || (mEnc = new TextEncoder())).encode(str);
     } else {
       const utf8 = unescape(encodeURIComponent(str));
       bytes = new Uint8Array(utf8.length);
       for (let i = 0; i < utf8.length; i++) bytes[i] = utf8.charCodeAt(i);
     }
-    const K = [
-      0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98,
-      0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786,
-      0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8,
-      0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13,
-      0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819,
-      0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a,
-      0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
-      0xc67178f2
-    ];
+    const K = shaK;
     let h0 = 0x6a09e667,
       h1 = 0xbb67ae85,
       h2 = 0x3c6ef372,
@@ -4843,7 +5696,13 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
     }
     const env = host.startsWith("test.") ? "test" : "live";
     const scope = account ? "account-proof-v1|" + env : "owner-proof-v1|" + env + "|" + charId;
-    return "v1:" + mwiSha256Hex("mwi-" + scope + "|" + userId + "|" + userCreatedAt);
+    const ck = scope + "|" + userId + "|" + userCreatedAt,
+      hit = mPrf.get(ck);
+    if (hit) return hit;
+    const p = "v1:" + mwiSha256Hex("mwi-" + ck);
+    if (mPrf.size >= 32) mPrf.delete(mPrf.keys().next().value);
+    mPrf.set(ck, p);
+    return p;
   }
 
   function capturePlannerCharacter(lang, game = findMwiGameState(lang)) {
@@ -4864,18 +5723,9 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
     }
     let buffs;
     for (const source of [state, character, state.guild]) {
-      for (const k of [
-        "characterGuildBuffMap",
-        "characterGuildBuffDict",
-        "characterGuildBuffs",
-        "characterGuildBuffLevelMap",
-        "characterGuildBuffLevelDict",
-        "guildBuffLevelMap",
-        "guildBuffLevelDict",
-        "guildBuffLevels",
-        "guildBuffMap",
-        "guildBuffDict"
-      ])
+      for (const k of "characterGuildBuffMap,characterGuildBuffDict,characterGuildBuffs,characterGuildBuffLevelMap,characterGuildBuffLevelDict,guildBuffLevelMap,guildBuffLevelDict,guildBuffLevels,guildBuffMap,guildBuffDict".split(
+        ","
+      ))
         if (source?.[k] != null) {
           buffs = source[k];
           break;
@@ -4941,6 +5791,8 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
       cleanedGameMode === "standard" || cleanedGameMode === "ironcow" || cleanedGameMode === "legacy_ironcow"
         ? cleanedGameMode
         : null;
+    const gb = state.guildBuildingLevelDict ?? state.guildBuildingLevelMap,
+      hasGb = hasGameEntries(gb);
     return {
       schema: "mwi-planner-character-v1",
       server: "api." + host,
@@ -4959,7 +5811,15 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
       ...(currentCombat ? { currentCombat } : {}),
       abilities,
       rooms: levels(state.characterHouseRoomDict ?? state.characterHouseRoomMap, "houseRoomHrid"),
-      shrines: levels(buffs ?? ([null, 0].includes(character.guildId) ? [] : null), "guildBuffHrid"),
+      shrines: [null, 0].includes(character.guildId)
+        ? []
+        : (levels(buffs ?? null, "guildBuffHrid")?.map((r) => {
+            const m = hasGb && shRe.exec(r.guildBuffHrid || "");
+            if (!m) return r;
+            const rc = gameEntry(gb, "/guild_shrines/" + m[1]);
+            const cap = number(typeof rc === "object" && rc !== null ? (rc.level ?? rc.currentLevel) : rc);
+            return { ...r, level: Math.min(r.level || 0, Math.max(0, Math.floor(cap ?? 0))) };
+          }) ?? null),
       ...(ach ? { achievements: ach.achievements, achievementTiers: ach.achievementTiers } : {}),
       communityBuffs: extractLiveCommunityBuffs(state, character),
       ...(labyrinth ? { labyrinth } : {})
@@ -5147,7 +6007,15 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
     const worn = Object.fromEntries(items.map((i) => [i.itemLocationHrid, i]));
     const equipment =
       extractGameLoadouts(
-        { 1: { name: "1", actionTypeHrid: "/action_types/combat", wearableMap: worn, useExactEnhancement: true } },
+        {
+          1: {
+            name: "1",
+            ordinal: 0,
+            actionTypeHrid: "/action_types/combat",
+            wearableMap: worn,
+            useExactEnhancement: true
+          }
+        },
         [],
         []
       )?.[0]?.equipment || {};
@@ -5277,101 +6145,6 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
     return { ...meta, player };
   }
 
-  function findMwiAccountState(host = location.hostname) {
-    const cleanHost = String(host || location.hostname || "")
-      .toLowerCase()
-      .replace(/^www\./, "");
-    const root = (pageWindow.document || document).getElementById("root");
-    const start =
-      root && Object.keys(root).find((k) => k.startsWith("__reactContainer") || k.startsWith("__reactFiber"));
-    const queue = start ? [root[start]] : [];
-    const seen = new Set();
-    let user = null;
-    let characters = null;
-    const pickUser = (obj) => {
-      const u = obj?.user;
-      if (
-        u &&
-        typeof u === "object" &&
-        Number.isSafeInteger(Number(u.id)) &&
-        Number(u.id) > 0 &&
-        typeof u.createdAt === "string" &&
-        u.createdAt.trim()
-      )
-        return u;
-      return null;
-    };
-    const pickChars = (obj) => {
-      for (const key of ["characters", "characterList", "accountCharacters"]) {
-        const list = obj?.[key];
-        if (!Array.isArray(list) || !list.length) continue;
-        const valid = list.filter(
-          (c) => c && typeof c === "object" && Number.isSafeInteger(Number(c.id)) && Number(c.id) > 0
-        );
-        if (valid.length) return valid;
-      }
-      return null;
-    };
-    while (queue.length && seen.size < 2500 && (!user || !characters)) {
-      const f = queue.pop();
-      if (!f || seen.has(f)) continue;
-      seen.add(f);
-      for (const bag of [f.stateNode?.state, f.stateNode?.props, f.memoizedProps, f.memoizedState]) {
-        if (!bag || typeof bag !== "object") continue;
-        if (!user) user = pickUser(bag);
-        if (!characters) characters = pickChars(bag);
-        if (bag.memoizedState && typeof bag.memoizedState === "object") {
-          if (!user) user = pickUser(bag.memoizedState);
-          if (!characters) characters = pickChars(bag.memoizedState);
-        }
-      }
-      queue.push(f.child, f.sibling, f.current, f.stateNode?.current);
-    }
-    return user ? { host: cleanHost, user, characters } : null;
-  }
-
-  // Observe /characterSelect (or /v1/characters) to bind all characters on the same account.
-  async function plannerCharacterSelectProofs(host = location.hostname, fetchCharacters = globalThis.fetch) {
-    const account = findMwiAccountState(host);
-    if (!account?.user?.createdAt) return null;
-    const userId = Number(account.user.id);
-    let chars = Array.isArray(account.characters) ? account.characters : [];
-    if (!chars.length && fetchCharacters) {
-      const test = account.host.startsWith("test.");
-      const domain = account.host.replace(/^test\./, "");
-      const response = await fetchCharacters("https://" + (test ? "api-test." : "api.") + domain + "/v1/characters", {
-        credentials: "include"
-      });
-      if (response.ok) {
-        const body = await response.json();
-        if (Array.isArray(body?.characters)) chars = body.characters;
-      }
-    }
-    const valid = chars
-      .filter((c) => {
-        const id = Number(c?.id);
-        const uid = c?.userID ?? c?.userId;
-        return Number.isSafeInteger(id) && id > 0 && (!uid || Number(uid) === userId);
-      })
-      .slice(0, 4);
-    if (!valid.length) return null;
-    const state = { user: account.user };
-    const accountProof = computeOwnerProof(account.host, state, { id: Number(valid[0].id), userID: userId }, true);
-    if (!accountProof) return null;
-    const proofs = Object.fromEntries(
-      valid
-        .map((c) => [Number(c.id), computeOwnerProof(account.host, state, { id: Number(c.id), userID: userId })])
-        .filter(([, proof]) => Boolean(proof))
-    );
-    if (!Object.keys(proofs).length) return null;
-    return {
-      accountProof,
-      proofs,
-      env: account.host.startsWith("test.") ? "test" : "live",
-      characterIds: Object.keys(proofs).map(Number)
-    };
-  }
-
   // Only the game's own character-selection endpoint is used for legacy account verification.
   async function plannerSiblingProofs(game, fetchCharacters = globalThis.fetch) {
     if (!fetchCharacters || !game.state.user?.createdAt) return {};
@@ -5389,332 +6162,6 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
         .filter((c) => Number.isSafeInteger(c.id) && c.id > 0)
         .map((c) => [c.id, computeOwnerProof(game.host, game.state, { ...game.character, id: c.id })])
     );
-  }
-
-  const PLANNER_COMBAT_ACTION_RE = /^\/actions\/combat\/[a-z0-9_]+$/;
-  const PLANNER_COMBAT_SLOTS = new Set([
-    "head",
-    "body",
-    "legs",
-    "feet",
-    "hands",
-    "weapon",
-    "off_hand",
-    "pouch",
-    "back",
-    "neck",
-    "earrings",
-    "ring",
-    "charm",
-    "trinket"
-  ]);
-  const PLANNER_COMBAT_SKILLS = new Set(["stamina", "intelligence", "attack", "melee", "defense", "ranged", "magic"]);
-
-  function plannerNormalizeTier(raw) {
-    if (raw == null || raw === "") return null;
-    const n = Number(raw);
-    return Number.isInteger(n) && n >= 0 && n <= 5 ? n : null;
-  }
-
-  function plannerExtractBattleUnits(players) {
-    const list = Array.isArray(players) ? players : gameEntries(players).map(([, v]) => v);
-    const out = [];
-    for (const unit of list) {
-      if (!unit || typeof unit !== "object") continue;
-      const cid = Number(unit.character?.id ?? unit.characterId ?? unit.characterID ?? unit.id);
-      const name = plannerCharacterName(unit.character || unit);
-      if (!(Number.isSafeInteger(cid) && cid > 0) && !name) continue;
-      const maxHp = Math.floor(Number(unit.maxHitpoints ?? unit.combatDetails?.maxHitpoints));
-      const maxMp = Math.floor(Number(unit.maxManapoints ?? unit.combatDetails?.maxManapoints));
-      const combatLevel = Math.floor(Number(unit.combatDetails?.combatStats?.combatLevel ?? unit.combatLevel));
-      const rawAbilities = Array.isArray(unit.combatAbilities) ? unit.combatAbilities : unit.abilities;
-      const abilities = Array.isArray(rawAbilities)
-        ? rawAbilities
-            .map((a) => {
-              const hrid = typeof a === "string" ? a : a?.abilityHrid;
-              if (typeof hrid !== "string" || !hrid.startsWith("/abilities/")) return null;
-              const lv = Math.floor(Number(a?.level));
-              return Number.isFinite(lv) && lv > 0 ? { abilityHrid: hrid, level: lv } : { abilityHrid: hrid };
-            })
-            .filter(Boolean)
-            .slice(0, 5)
-        : [];
-      out.push({
-        ...(Number.isSafeInteger(cid) && cid > 0 ? { characterId: cid } : {}),
-        ...(name ? { name } : {}),
-        ...(Number.isFinite(maxHp) && maxHp > 0 ? { maxHitpoints: maxHp } : {}),
-        ...(Number.isFinite(maxMp) && maxMp > 0 ? { maxManapoints: maxMp } : {}),
-        ...(Number.isFinite(combatLevel) && combatLevel > 0 ? { combatLevel } : {}),
-        ...(abilities.length ? { abilities } : {})
-      });
-    }
-    return out;
-  }
-
-  function plannerActiveCombatAction(game, recentActions) {
-    const sources = [
-      game?.state?.characterActions,
-      recentActions,
-      game?.state?.currentActions,
-      game?.state?.currentAction ? [game.state.currentAction] : null
-    ];
-    for (const src of sources) {
-      const rows = Array.isArray(src) ? src : gameEntries(src).map(([, v]) => v);
-      const active = rows.find((row) => row && typeof row === "object" && row.isDone !== true);
-      if (!active) continue;
-      const actionHrid = typeof active.actionHrid === "string" ? active.actionHrid : "";
-      if (!PLANNER_COMBAT_ACTION_RE.test(actionHrid)) return null;
-      const difficultyTier = plannerNormalizeTier(active.difficultyTier ?? active.tier);
-      const partyId = Number(active.partyId ?? active.partyID ?? 0);
-      return {
-        actionHrid,
-        difficultyTier,
-        partyId: Number.isSafeInteger(partyId) && partyId > 0 ? partyId : 0
-      };
-    }
-    return null;
-  }
-
-  // Only returns a result when the player has genuinely started combat (never idle or draft party lobby).
-  function plannerActiveCombat(game, { battleEvent = null, recentActions = null, partyInfo = undefined } = {}) {
-    if (!game?.character?.id) return null;
-    const ownerId = Number(game.character.id);
-    const ownerName = plannerCharacterName(game.character);
-    const info = partyInfo !== undefined ? partyInfo : plannerPartyInfo(game);
-    const party = info ? plannerCurrentParty(game, info) : { id: 0, members: [] };
-    const activeAction = plannerActiveCombatAction(game, recentActions);
-    const isBattleMsg = battleEvent?.type === "new_battle";
-    const battleAction = isBattleMsg
-      ? [battleEvent?.actionHrid, battleEvent?.combatActionHrid, battleEvent?.zoneHrid].find(
-          (v) => typeof v === "string" && PLANNER_COMBAT_ACTION_RE.test(v)
-        )
-      : undefined;
-    const battleMatchesAction = !activeAction || !battleAction || battleAction === activeAction.actionHrid;
-    const battleUnits = isBattleMsg && battleMatchesAction ? plannerExtractBattleUnits(battleEvent.players) : [];
-    const ownerInBattle =
-      isBattleMsg &&
-      battleMatchesAction &&
-      (!battleUnits.length ||
-        battleUnits.some((u) => (u.characterId && u.characterId === ownerId) || (ownerName && u.name === ownerName)));
-    if (!activeAction && !ownerInBattle) return null;
-
-    const partyStatus = String(info?.party?.status || info?.party?.partyStatus || "").toLowerCase();
-    const partyInCombat = Boolean(
-      party.id > 0 &&
-      (activeAction?.partyId === party.id ||
-        (activeAction &&
-          !activeAction.partyId &&
-          party.actionHrid &&
-          party.actionHrid === activeAction.actionHrid &&
-          (battleUnits.length > 1 || info?.party?.isInCombat === true || partyStatus.includes("combat"))) ||
-        (ownerInBattle &&
-          (battleUnits.length > 1 || info?.party?.isInCombat === true || partyStatus.includes("combat"))))
-    );
-
-    const actionHrid = activeAction?.actionHrid || battleAction || (partyInCombat ? party.actionHrid : "");
-    if (!PLANNER_COMBAT_ACTION_RE.test(actionHrid || "")) return null;
-
-    const difficultyTier =
-      activeAction?.difficultyTier ??
-      (battleMatchesAction ? plannerNormalizeTier(battleEvent?.difficultyTier ?? battleEvent?.tier) : null) ??
-      (partyInCombat ? plannerNormalizeTier(party.difficultyTier) : null) ??
-      0;
-
-    return {
-      roomType: partyInCombat || battleUnits.length > 1 ? "party" : "solo",
-      partyId: partyInCombat ? party.id : activeAction?.partyId || 0,
-      actionHrid,
-      difficultyTier,
-      trigger: ownerInBattle ? "new_battle" : "active_action",
-      battleUnits
-    };
-  }
-
-  function plannerExtractWornEquipmentFromSnapshot(snap) {
-    const eq = {};
-    let twoHand = false;
-    for (const row of Array.isArray(snap?.items) ? snap.items : []) {
-      const loc = String(row?.itemLocationHrid || "");
-      if (!loc.startsWith("/item_locations/") || loc === "/item_locations/inventory" || loc.includes("market"))
-        continue;
-      const rawSlot = loc.slice("/item_locations/".length);
-      const slot = rawSlot === "main_hand" || rawSlot === "two_hand" ? "weapon" : rawSlot;
-      if (!PLANNER_COMBAT_SLOTS.has(slot)) continue;
-      if (!isGameItemHrid(row.itemHrid) || !(Number(row.count) > 0)) continue;
-      if (rawSlot === "two_hand") twoHand = true;
-      eq[slot] = {
-        itemHrid: row.itemHrid,
-        enhancementLevel: Math.max(0, Math.min(20, Math.floor(Number(row.enhancementLevel) || 0)))
-      };
-    }
-    if (twoHand) delete eq.off_hand;
-    return eq;
-  }
-
-  function plannerCanonicalObject(obj) {
-    if (!obj || typeof obj !== "object" || Array.isArray(obj)) return obj;
-    const out = {};
-    for (const key of Object.keys(obj).sort()) out[key] = plannerCanonicalObject(obj[key]);
-    return out;
-  }
-
-  function plannerCombatRoomRecord(game, snap, partyRecord, activeCombat, now = Date.now()) {
-    if (!snap || !activeCombat || !PLANNER_COMBAT_ACTION_RE.test(activeCombat.actionHrid || "")) return null;
-    const env = /test[.-]/.test(String(snap.server || game?.host || "")) ? "test" : "live";
-    const characterId = Number(snap.characterId);
-    if (!Number.isSafeInteger(characterId) || characterId <= 0) return null;
-    const ownerKey = env + ":" + characterId;
-
-    const levels = {};
-    for (const row of Array.isArray(snap.skills) ? snap.skills : []) {
-      const sk = String(row?.id || "")
-        .split("/")
-        .pop();
-      const lv = Math.floor(Number(row?.level));
-      if (PLANNER_COMBAT_SKILLS.has(sk) && Number.isFinite(lv) && lv > 0) levels[sk] = lv;
-    }
-    if (!Object.keys(levels).length) return null;
-
-    const abilityLevels = {};
-    for (const row of Array.isArray(snap.abilities) ? snap.abilities : []) {
-      const lv = Math.floor(Number(row?.level));
-      if (typeof row?.abilityHrid === "string" && row.abilityHrid.startsWith("/abilities/") && lv > 0) {
-        abilityLevels[row.abilityHrid] = lv;
-      }
-    }
-    const houseRooms = {};
-    for (const row of Array.isArray(snap.rooms) ? snap.rooms : []) {
-      const lv = Math.floor(Number(row?.level));
-      if (typeof row?.houseRoomHrid === "string" && row.houseRoomHrid.startsWith("/house_rooms/") && lv >= 0) {
-        houseRooms[row.houseRoomHrid] = lv;
-      }
-    }
-    const guildBuffs = {};
-    for (const row of Array.isArray(snap.shrines) ? snap.shrines : []) {
-      const lv = Math.floor(Number(row?.level));
-      if (typeof row?.guildBuffHrid === "string" && row.guildBuffHrid.endsWith("_combat") && lv >= 0) {
-        guildBuffs[row.guildBuffHrid] = lv;
-      }
-    }
-    const achievements =
-      snap.achievements && typeof snap.achievements === "object"
-        ? Object.fromEntries(
-            Object.entries(snap.achievements).filter(([k, v]) => k.startsWith("/achievements/") && v === true)
-          )
-        : {};
-
-    const equipment = plannerExtractWornEquipmentFromSnapshot(snap);
-    const currentCombat = snap.currentCombat && typeof snap.currentCombat === "object" ? snap.currentCombat : {};
-
-    const membersById = new Map();
-    if (activeCombat.roomType === "party") {
-      const partyMembers =
-        partyRecord?.ownerKey === ownerKey &&
-        (!activeCombat.partyId || partyRecord.id === activeCombat.partyId) &&
-        Array.isArray(partyRecord.members)
-          ? partyRecord.members
-          : [];
-      for (const row of partyMembers) {
-        const cid = Number(row?.characterId);
-        if (!Number.isSafeInteger(cid) || cid <= 0 || cid === characterId) continue;
-        membersById.set(cid, {
-          characterId: cid,
-          name: String(row.name || "")
-            .trim()
-            .slice(0, 64),
-          loadoutId: Number(row.loadoutId) || 0,
-          expectsSelectedLoadout: Number(row.loadoutId) > 0,
-          ...(row.loadoutStatus ? { loadoutStatus: row.loadoutStatus } : {}),
-          observed: {
-            hasProfile: Boolean(row.profile?.player),
-            hasLoadout: Boolean(row.loadout?.preset),
-            inBattle: false
-          },
-          ...(row.profile?.player
-            ? { profile: { observedAt: row.profile.observedAt || now, player: row.profile.player } }
-            : {}),
-          ...(row.loadout?.preset
-            ? {
-                loadout: {
-                  observedAt: row.loadoutViewedAt || row.loadout.observedAt || now,
-                  preset: row.loadout.preset
-                }
-              }
-            : {})
-        });
-      }
-      for (const unit of Array.isArray(activeCombat.battleUnits) ? activeCombat.battleUnits : []) {
-        const cid =
-          Number(unit.characterId) ||
-          [...membersById.values()].find((m) => unit.name && m.name === unit.name)?.characterId ||
-          0;
-        if (!Number.isSafeInteger(cid) || cid <= 0 || cid === characterId) continue;
-        const existing = membersById.get(cid) || {
-          characterId: cid,
-          name: String(unit.name || "")
-            .trim()
-            .slice(0, 64),
-          loadoutId: 0,
-          expectsSelectedLoadout: false,
-          observed: { hasProfile: false, hasLoadout: false, inBattle: true }
-        };
-        existing.name =
-          existing.name ||
-          String(unit.name || "")
-            .trim()
-            .slice(0, 64);
-        existing.observed.inBattle = true;
-        const { characterId: _dropCid, ...safeUnit } = unit;
-        if (Object.keys(safeUnit).length) existing.battleUnit = safeUnit;
-        membersById.set(cid, existing);
-      }
-    }
-    const members = [...membersById.values()].sort((a, b) => a.characterId - b.characterId).slice(0, 4);
-    const roomType =
-      activeCombat.roomType === "party" || members.length > 0 || activeCombat.partyId > 0 ? "party" : "solo";
-
-    const signature = JSON.stringify(
-      plannerCanonicalObject({
-        ownerKey,
-        roomType,
-        actionHrid: activeCombat.actionHrid,
-        difficultyTier: activeCombat.difficultyTier,
-        equipment,
-        currentCombat,
-        levels,
-        members: members.map((m) => ({ characterId: m.characterId, loadoutId: m.loadoutId }))
-      })
-    );
-    const id = "cr_" + mwiSha256Hex(signature).slice(0, 20);
-
-    return {
-      schema: "mwi-combat-room-v1",
-      id,
-      ownerKey,
-      server: snap.server,
-      characterId,
-      characterName: snap.name,
-      roomType,
-      partyId: activeCombat.partyId || 0,
-      actionHrid: activeCombat.actionHrid,
-      difficultyTier: activeCombat.difficultyTier,
-      trigger: activeCombat.trigger,
-      firstSeenAt: now,
-      lastSeenAt: now,
-      battleCount: 1,
-      ...(snap.communityBuffs ? { communityBuffs: snap.communityBuffs } : {}),
-      self: {
-        gameMode: snap.gameMode || "standard",
-        levels,
-        abilityLevels,
-        equipment,
-        currentCombat,
-        houseRooms,
-        guildBuffs,
-        achievements
-      },
-      members
-    };
   }
 
   // Invite history also contains passive roster observations. Only read confirmed profile views.
@@ -5838,6 +6285,14 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
     readerOptions = { itemKinds, supplyFields };
     return readerOptions;
   }
+  function fetchWithTimeout(url, options, timeoutMs) {
+    if (typeof AbortController !== "function") return pageWindow.fetch(url, options);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    return Promise.resolve(pageWindow.fetch(url, { ...options, signal: controller.signal })).finally(() =>
+      clearTimeout(timer)
+    );
+  }
   globalThis.MwiPlannerViewedFragment = (game, raw, loadout, at) =>
     plannerViewedFragment(game, raw, loadout, at, linkReaderOptions());
   function captureStableLinkGame() {
@@ -5870,8 +6325,9 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
     }
     const teammates = teammate ? [teammate] : [];
     let party;
-    if ("partyInfo" in game.state) {
-      const current = plannerCurrentParty(game);
+    const partyInfo = plannerPartyInfo(game);
+    if (partyInfo !== undefined) {
+      const current = plannerCurrentParty(game, partyInfo);
       const ownerKey = (game.host.startsWith("test.") ? "test:" : "live:") + game.character.id;
       const members = current.members.map((row) => {
         const member = {
@@ -5901,7 +6357,7 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
     }
     // The guild reader only returns minimized records belonging to this character.
     try {
-      teammates.push(...(pageWindow.__mwiGuildCreditBridge?.viewedForPlanner?.(game.character.id) || []));
+      teammates.push(...(pageWindow.__mwiGuildCreditBridge?.viewedForPlanner?.(game.character.id, game) || []));
     } catch {
       /* Optional assistant. */
     }
@@ -5910,9 +6366,7 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
       .catch(() => []);
     if (snapshot.accountProof) {
       try {
-        const proofs = await plannerSiblingProofs(game, (url, options) =>
-          pageWindow.fetch(url, { ...options, signal: AbortSignal.timeout(3000) })
-        );
+        const proofs = await plannerSiblingProofs(game, (url, options) => fetchWithTimeout(url, options, 3000));
         if (Object.keys(proofs).length) snapshot.siblingProofs = proofs;
       } catch {
         /* The current character still has its own proof. */
@@ -6023,9 +6477,14 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
   network.watch((origin) => {
     plannerUrl = origin + "/";
     for (const link of document.querySelectorAll("a[" + linkAttribute + "]")) {
-      const target = new URL(link.href);
-      if (!["https://layu.love", "https://layu.shapez.ltd"].includes(target.origin)) continue;
-      link.href = origin + target.pathname + target.search + target.hash;
+      try {
+        const target = new URL(link.href);
+        if (!["https://layu.love", "https://layu.shapez.ltd"].includes(target.origin)) continue;
+        const next = origin + target.pathname + target.search + target.hash;
+        if (link.href !== next) link.href = next;
+      } catch {
+        // Ignore malformed hrefs.
+      }
     }
   });
 
@@ -6056,18 +6515,31 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
       // Fall through to DOM and Clipboard API fallbacks.
     }
     let copied = false;
+    const prevActive = document.activeElement;
     try {
       const ta = document.createElement("textarea");
       ta.value = text;
       ta.setAttribute("readonly", "");
       ta.style.cssText = "position:fixed;top:-9999px;left:-9999px;opacity:0";
       (document.body || document.documentElement)?.appendChild(ta);
-      ta.focus();
+      try {
+        ta.focus({ preventScroll: true });
+      } catch {
+        ta.focus();
+      }
       ta.select();
       copied = Boolean(document.execCommand?.("copy"));
       ta.remove();
     } catch {
       // Fall through to Clipboard API fallback.
+    } finally {
+      try {
+        if (prevActive && prevActive.isConnected !== false && typeof prevActive.focus === "function") {
+          prevActive.focus({ preventScroll: true });
+        }
+      } catch {
+        // Ignore focus restoration errors.
+      }
     }
     if (!copied) {
       try {
@@ -6116,13 +6588,20 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
     if (copied && link) {
       link.href = `${plannerUrl}?mwi_entry=${route}&mwi_clip=1#${route}`;
       flashCopiedHint(link);
-      window.setTimeout(() => {
+      window.clearTimeout(Number(link.dataset?.layuClipTimer || 0));
+      const clipTimer = window.setTimeout(() => {
+        if (link.dataset) delete link.dataset.layuClipTimer;
         if (link.href.includes("mwi_clip=1")) {
-          const target = new URL(link.href);
-          target.searchParams.delete("mwi_clip");
-          link.href = target.href;
+          try {
+            const target = new URL(link.href);
+            target.searchParams.delete("mwi_clip");
+            link.href = target.href;
+          } catch {
+            // Ignore malformed hrefs.
+          }
         }
       }, 5000);
+      if (link.dataset) link.dataset.layuClipTimer = String(clipTimer);
     }
     return copied;
   }
@@ -6152,23 +6631,37 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
         return;
       stop();
       const data = await payload;
-      if (data && !tab.closed)
-        tab.postMessage({ type: "mwi-planner-delivery", id, kind, payload: data }, target.origin);
+      if (data && !tab.closed) {
+        try {
+          tab.postMessage({ type: "mwi-planner-delivery", id, kind, payload: data }, target.origin);
+        } catch {
+          // Ignore closed or unreachable target tab.
+        }
+      }
     }
     const deadline = Date.now() + 60000;
     const timer = window.setInterval(() => {
       if (tab.closed || Date.now() > deadline) return stop();
-      if (target) tab.postMessage({ type: "mwi-planner-offer", id }, target.origin);
+      if (target) {
+        try {
+          tab.postMessage({ type: "mwi-planner-offer", id }, target.origin);
+        } catch {
+          stop();
+        }
+      }
     }, 300);
     window.addEventListener("message", ready);
-    network.resolve().then((origin) => {
-      if (tab.closed) return stop();
-      target = new URL(origin);
-      target.hash = route;
-      if (kind === "bundle") target.searchParams.set("mwi_entry", route);
-      target.searchParams.set("handoff", id);
-      tab.location.replace(target.href);
-    });
+    network
+      .resolve()
+      .then((origin) => {
+        if (tab.closed) return stop();
+        target = new URL(origin);
+        target.hash = route;
+        if (kind === "bundle") target.searchParams.set("mwi_entry", route);
+        target.searchParams.set("handoff", id);
+        tab.location.replace(target.href);
+      })
+      .catch(() => stop());
     return true;
   }
 
@@ -6207,8 +6700,12 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
         if (network.isFresh()) return;
         event.preventDefault();
         network.resolve().then((origin) => {
-          const target = new URL(link.href);
-          link.href = origin + target.pathname + target.search + target.hash;
+          try {
+            const target = new URL(link.href);
+            link.href = origin + target.pathname + target.search + target.hash;
+          } catch {
+            // Keep existing href if malformed.
+          }
           link.click();
         });
       };
@@ -6239,14 +6736,45 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
     if (root.hasAttribute(ownerAttribute)) {
       if (!root.hasAttribute("data-layu-planner-sidebar-arrival")) {
         root.setAttribute("data-layu-planner-sidebar-arrival", "");
+        const linkSel = "a[" + linkAttribute + "]";
+        let upgradeQueued = false;
         const upgrade = () => {
-          for (const link of root.querySelectorAll("a[" + linkAttribute + "]")) {
+          upgradeQueued = false;
+          for (const link of root.querySelectorAll(linkSel)) {
             const route = link.getAttribute(linkAttribute);
-            if (["labyrinth", "simulator"].includes(route))
-              link.href = plannerUrl + "?mwi_entry=" + route + "#" + route;
+            if (!["labyrinth", "simulator"].includes(route)) continue;
+            if (link.href.includes("mwi_clip=1")) continue;
+            const next = plannerUrl + "?mwi_entry=" + route + "#" + route;
+            if (link.href !== next) link.href = next;
           }
         };
-        new MutationObserver(upgrade).observe(root, { childList: true, subtree: true });
+        const scheduleUpgrade = () => {
+          if (upgradeQueued) return;
+          upgradeQueued = true;
+          if (typeof window.requestAnimationFrame === "function") {
+            window.requestAnimationFrame(upgrade);
+          } else {
+            Promise.resolve().then(upgrade);
+          }
+        };
+        const hasPlannerLink = (nodes) => {
+          if (!nodes || !nodes.length) return false;
+          for (let i = 0; i < nodes.length; i++) {
+            const node = nodes[i];
+            if (node?.nodeType === 1 && (node.matches?.(linkSel) || node.querySelector?.(linkSel))) {
+              return true;
+            }
+          }
+          return false;
+        };
+        new MutationObserver((records) => {
+          for (let i = 0; i < records.length; i++) {
+            if (hasPlannerLink(records[i].addedNodes) || hasPlannerLink(records[i].removedNodes)) {
+              scheduleUpgrade();
+              return;
+            }
+          }
+        }).observe(root, { childList: true, subtree: true });
         upgrade();
       }
       return;
@@ -6266,8 +6794,11 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
     });
     const [labyrinth, simulator] = entries;
 
+    let lastLocale = "";
     function localize() {
       const locale = readLocale();
+      if (locale === lastLocale) return;
+      lastLocale = locale;
       const [hint, ...names] = /^zh-(?:tw|hk|mo|hant)(?:-|$)/i.test(locale)
         ? ["在新分頁開啟", "迷宮配裝優化 LAYU", "超級戰鬥模擬器 LAYU"]
         : /^zh(?:-|$)/i.test(locale)
@@ -6279,11 +6810,45 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
         if (!link.dataset?.layuHintTimer && link.textContent !== name) {
           link.textContent = name;
         }
-        link.setAttribute("aria-label", `${name} (${hint})`);
+        const ariaLabel = `${name} (${hint})`;
+        if (link.getAttribute?.("aria-label") !== ariaLabel) {
+          link.setAttribute("aria-label", ariaLabel);
+        }
       });
     }
 
-    const localeObserver = new MutationObserver(localize);
+    const isOwnEntry = (node) => {
+      const el = node?.nodeType === 1 ? node : node?.parentElement;
+      return Boolean(el && entries.some((entry) => entry === el || entry.contains?.(el)));
+    };
+    const localeObserver = new MutationObserver((records) => {
+      if (records.every((record) => isOwnEntry(record.target))) return;
+      localize();
+    });
+
+    let observingRoot = false;
+    const sidebarObserver = new MutationObserver((records) => {
+      if (!sidebar?.isConnected || records.some((record) => record.target === sidebar)) mount();
+    });
+
+    function watchSidebar() {
+      if (sidebar?.isConnected) {
+        if (observingRoot) {
+          sidebarObserver.disconnect();
+          observingRoot = false;
+        } else {
+          sidebarObserver.disconnect();
+        }
+        sidebarObserver.observe(sidebar, { childList: true });
+        for (let ancestor = sidebar.parentElement; ancestor; ancestor = ancestor.parentElement) {
+          sidebarObserver.observe(ancestor, { childList: true });
+        }
+      } else if (!observingRoot) {
+        sidebarObserver.disconnect();
+        sidebarObserver.observe(root, { childList: true, subtree: true });
+        observingRoot = true;
+      }
+    }
 
     function mount() {
       const nextSidebar = sidebar?.isConnected ? sidebar : document.querySelector(sidebarSelector);
@@ -6291,6 +6856,7 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
         localeObserver.disconnect();
         if (nextSidebar) localeObserver.observe(nextSidebar, { characterData: true, childList: true, subtree: true });
         sidebar = nextSidebar;
+        watchSidebar();
       }
       if (!sidebar) return;
 
@@ -6310,10 +6876,7 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
       }
     }
 
-    const sidebarObserver = new MutationObserver((records) => {
-      if (!sidebar?.isConnected || records.some((record) => record.target === sidebar)) mount();
-    });
-    sidebarObserver.observe(root, { childList: true, subtree: true });
+    watchSidebar();
     mount();
   }
 
