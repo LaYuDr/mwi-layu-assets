@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         资产助手
 // @namespace    https://www.milkywayidle.com/mwi-layu-assets
-// @version      0.1.16
+// @version      0.1.17
 // @author       柆雨
 // @description  银河奶牛资产助手：按游戏原生市场价格估算资产，记录资产历史与分项变化，支持本地备份。
 // @name:zh-CN   资产助手
@@ -4861,8 +4861,10 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
     "cyclops,dryad,frost_sniper,giant_mantis,giant_scorpion,mimic,pyre_hunter,salamander,shadow_archer,siren".split(
       ","
     );
+  var LIFE_SKILL_TAILS =
+    "milking,foraging,woodcutting,cheesesmithing,crafting,tailoring,cooking,brewing,alchemy,enhancing".split(",");
   var upgradeFieldMap =
-    "damage:CombatDamage,attack_speed:AttackSpeed,cast_speed:CastSpeed,critical_rate:CriticalRate,experience:Experience"
+    "damage:CombatDamage,attack_speed:AttackSpeed,cast_speed:CastSpeed,critical_rate:CriticalRate,experience:Experience,skilling_speed:SkillActionSpeed,skilling_efficiency:SkillingEfficiency,skilling_success:SkillingSuccess,skilling_double_progress:SkillingDoubleProgress"
       .split(",")
       .map((p) => {
         const [k, f] = p.split(":");
@@ -5343,7 +5345,11 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
       attack_speed: 0,
       cast_speed: 0,
       critical_rate: 0,
-      experience: 0
+      experience: 0,
+      skilling_speed: 0,
+      skilling_efficiency: 0,
+      skilling_success: 0,
+      skilling_double_progress: 0
     };
     for (const [key, field] of upgradeFieldMap) {
       const val = clampUpgrade(info?.[field] ?? character?.[field]);
@@ -5372,9 +5378,13 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
     const hasLabCrates = Boolean(
       lab && (Object.hasOwn(lab, "coffeeCrateItemHrid") || Object.hasOwn(lab, "foodCrateItemHrid"))
     );
+    const hasSettingTeaCrate = Boolean(setting && Object.hasOwn(setting, "labyrinthTeaCrateHrid"));
+    const hasLabTeaCrate = Boolean(lab && Object.hasOwn(lab, "teaCrateItemHrid"));
     let coffeeCrate = "";
     let foodCrate = "";
+    let teaCrate = "";
     let cratesDetected = false;
+    let teaCrateDetected = false;
     if (hasSettingCrates && (!runActive || !hasLabCrates)) {
       coffeeCrate = String(setting.labyrinthCoffeeCrateHrid || "");
       foodCrate = String(setting.labyrinthFoodCrateHrid || "");
@@ -5386,7 +5396,16 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
       cratesDetected = true;
       if (coffeeCrate || foodCrate) detected = true;
     }
-    const crates = { coffee: coffeeCrate, food: foodCrate };
+    if (hasSettingTeaCrate && (!runActive || !hasLabTeaCrate)) {
+      teaCrate = String(setting.labyrinthTeaCrateHrid || "");
+      teaCrateDetected = true;
+      detected = true;
+    } else if (hasLabTeaCrate) {
+      teaCrate = String(lab.teaCrateItemHrid || "");
+      teaCrateDetected = true;
+      if (teaCrate) detected = true;
+    }
+    const crates = { coffee: coffeeCrate, food: foodCrate, tea: teaCrate };
 
     const maxEnhByItem = new Map();
     for (const it of Array.isArray(items) ? items : []) {
@@ -5519,13 +5538,50 @@ var LZString=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZa
       }
     }
 
+    const skillingLoadouts = {};
+    if (setting) {
+      for (const sk of LIFE_SKILL_TAILS) {
+        const suffix = toPascal(sk);
+        const loadoutKey = "labyrinthLoadout" + suffix;
+        const loadoutId = Number(setting[loadoutKey] || 0);
+        if (!(loadoutId > 0)) continue;
+        const rawLoadout = loadoutDict ? lookupLoadout(loadoutDict, loadoutId) : null;
+        if (!rawLoadout) continue;
+        const toolSlot = sk + "_tool";
+        const equipment = {};
+        for (const [locKey, rawRef] of gameEntries(rawLoadout.wearableMap, true)) {
+          const parsed = parseGameWearable(rawRef);
+          if (!parsed || typeof parsed.itemHrid !== "string" || !parsed.itemHrid) continue;
+          const rawSlot = String(locKey || parsed.locationHrid || "")
+            .replace(/^\/item_locations\//, "")
+            .replace(/^\/equipment_types\//, "");
+          if (rawSlot !== toolSlot && !ALLOWED_SLOTS.has(rawSlot)) continue;
+          const enh = rawLoadout.useExactEnhancement
+            ? parsed.enhancementLevel
+            : (maxEnhByItem.get(parsed.itemHrid) ?? parsed.enhancementLevel);
+          equipment[rawSlot] = {
+            itemHrid: parsed.itemHrid,
+            enhancementLevel: Math.max(0, Math.min(20, Math.floor(enh)))
+          };
+        }
+        skillingLoadouts[sk] = {
+          loadoutId: Math.floor(loadoutId),
+          name: String(rawLoadout.name || ""),
+          equipment
+        };
+        detected = true;
+      }
+    }
+
     if (!detected) return null;
     return {
       source: "game-live",
       upgrades,
       crates,
       ...(cratesDetected ? { cratesDetected: true } : {}),
+      ...(teaCrateDetected ? { teaCrateDetected: true } : {}),
       loadouts,
+      ...(Object.keys(skillingLoadouts).length > 0 ? { skillingLoadouts } : {}),
       ...(assignedLoadoutIds.size > 0 ? { assignedLoadoutCount: Math.min(10, assignedLoadoutIds.size) } : {}),
       skipThresholds
     };
